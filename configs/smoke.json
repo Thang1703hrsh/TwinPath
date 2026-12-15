@@ -1,0 +1,13 @@
+{
+  "title": "Smoke test: Qwen2.5-0.5B → Llama-3.2-1B on a few rows",
+  "teacher": "Qwen/Qwen2.5-0.5B-Instruct",
+  "student_base": "unsloth/Llama-3.2-1B",
+  "student_sft": "erbacher/Llama-3.2-Tulu-3-1B-SFT",
+  "paper": "7b1b",
+  "data": {"limit": 160, "cal": 24, "dev": 16},
+  "teacher_dpo": {"tokens": 4096},
+  "student_pref": {"tokens": 4096},
+  "twinpath": {"rounds": 2, "horizon": 64, "tokens": 4096, "chunk": 512},
+  "judge": {"model": "Skywork/Skywork-Reward-V2-Llama-3.2-1B", "horizon": 128},
+  "eval": {"limit": 4, "models": ["dpo", "ctpd_origin", "tp_main"]}
+}

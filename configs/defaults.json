@@ -1,0 +1,43 @@
+{
+  "seed": 0,
+  "data": {
+    "source": "HuggingFaceH4/ultrafeedback_binarized",
+    "max_prompt": 512,
+    "max_answer": 512,
+    "cal": 800,
+    "dev": 600,
+    "limit": null
+  },
+  "score": {"tokens": 32768},
+  "teacher_dpo": {
+    "lr": 1e-5, "beta": 0.3, "batch": 16, "epochs": 1, "warmup": 0.05, "max_grad_norm": 1.0, "weight_decay": 0.0,
+    "rank": 64, "optimizer": "adamw", "tokens": 8192, "checkpointing": false
+  },
+  "student_pref": {
+    "lr": 1e-6, "beta": 0.1, "batch": 16, "epochs": 1, "warmup": 0.05, "max_grad_norm": 1.0, "weight_decay": 0.0,
+    "rank": 0, "optimizer": "adamw", "tokens": 16384, "checkpointing": false
+  },
+  "weights": {"k": 1.0, "mu": 1.0, "low": -0.5, "high": 1.5},
+  "twinpath": {
+    "lr": 1e-5, "batch": 16, "warmup": 0.05, "max_grad_norm": 1.0, "weight_decay": 0.0, "rewarm": 10,
+    "optimizer": "adamw", "tokens": 16384, "chunk": 2048, "checkpointing": false,
+    "rounds": 4, "horizon": 384, "temperature": 1.0, "top_k": 128, "floor": 1e-4, "beta": 0.1,
+    "grid": {
+      "tp_a1": {"alpha": 1.0, "kd": 0.0},
+      "tp_a3": {"alpha": 3.0, "kd": 0.0},
+      "tp_a1_kd": {"alpha": 1.0, "kd": 1.0},
+      "tp_a3_kd": {"alpha": 3.0, "kd": 1.0}
+    }
+  },
+  "judge": {
+    "model": "Skywork/Skywork-Reward-V2-Llama-3.1-8B",
+    "temperature": 0.7, "horizon": 1024, "tokens": 32768
+  },
+  "selection": {"min_length_ratio": 0.5, "max_length_ratio": 2.0, "max_completion_drop": 0.05},
+  "eval": {
+    "tasks": ["hellaswag", "arc_challenge", "mmlu", "truthfulqa_mc2", "winogrande", "gsm8k"],
+    "extra": ["ifeval"],
+    "models": null,
+    "limit": null
+  }
+}
