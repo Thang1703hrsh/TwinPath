@@ -1,14 +1,24 @@
 {
   "seed": 0,
+  "revisions": {
+    "Qwen/Qwen2.5-7B-Instruct": "a09a35458c702b33eeacc393d103063234e8bc28",
+    "unsloth/Llama-3.2-1B": "9535bd9b1d1dea6acafbdc4813b728796aeb28da",
+    "vukien2301/llama-3.2-1b-deita-sft-student": "5900e0a4fa809ab32a534ad8a5003c9a2bb28e32",
+    "Qwen/Qwen2.5-14B-Instruct": "cf98f3b3bbb457ad9e2bb7baf9a0125b6b88caa8",
+    "unsloth/Meta-Llama-3.1-8B": "e9a141a2091ea561b96483212645a2a05e6f99fc",
+    "xsample/Llama-3.1-MIG-Tulu-3-8B-SFT": "0deaf1b0b3344cf2ef09e636ebc7cc3ee281698a"
+  },
   "data": {
     "source": "HuggingFaceH4/ultrafeedback_binarized",
     "max_prompt": 512,
     "max_answer": 512,
     "cal": 800,
     "dev": 600,
+    "test": null,
     "limit": null
   },
   "score": {"tokens": 32768},
+  "control_lrs": [1e-6, 5e-6],
   "teacher_dpo": {
     "lr": 1e-5, "beta": 0.3, "batch": 16, "epochs": 1, "warmup": 0.05, "max_grad_norm": 1.0, "weight_decay": 0.0,
     "rank": 64, "optimizer": "adamw", "tokens": 8192, "checkpointing": false
@@ -18,22 +28,28 @@
     "rank": 0, "optimizer": "adamw", "tokens": 16384, "checkpointing": false
   },
   "weights": {"k": 1.0, "mu": 1.0, "low": -0.5, "high": 1.5},
+  "span": {"strength": 0.25, "scale": 0.3},
   "twinpath": {
     "lr": 1e-5, "batch": 16, "warmup": 0.05, "max_grad_norm": 1.0, "weight_decay": 0.0, "rewarm": 10,
     "optimizer": "adamw", "tokens": 16384, "chunk": 2048, "checkpointing": false,
-    "rounds": 4, "horizon": 384, "temperature": 1.0, "top_k": 128, "floor": 1e-4, "beta": 0.1,
+    "rounds": 4, "horizon": 384, "teacher_horizon": 768, "temperature": 1.0, "top_k": 128, "floor": 1e-4, "beta": 0.1,
     "grid": {
-      "tp_a1": {"alpha": 1.0, "kd": 0.0},
-      "tp_a3": {"alpha": 3.0, "kd": 0.0},
+      "tp_a1": {"alpha": 1.0, "kd": 0.0, "lr": 3e-6},
+      "tp_a3": {"alpha": 3.0, "kd": 0.0, "lr": 3e-6},
       "tp_a1_kd": {"alpha": 1.0, "kd": 1.0},
-      "tp_a3_kd": {"alpha": 3.0, "kd": 1.0}
+      "tp_a3_kd": {"alpha": 3.0, "kd": 1.0},
+      "tp_bounded": {"alpha": 1.0, "kd": 0.0, "max_shift": 1.5, "lr": 3e-6},
+      "tp_teach": {"alpha": 1.0, "kd": 1.0, "paths": "teacher"},
+      "tp_twin": {"alpha": 1.0, "kd": 1.0, "paths": "twin", "divergence": "reverse"},
+      "tp_twin_stop": {"alpha": 1.0, "kd": 1.0, "paths": "twin", "divergence": "reverse", "stop_anchor": 0.5}
     }
   },
   "judge": {
     "model": "Skywork/Skywork-Reward-V2-Llama-3.1-8B",
     "temperature": 0.7, "horizon": 1024, "tokens": 32768
   },
-  "selection": {"min_length_ratio": 0.5, "max_length_ratio": 2.0, "max_completion_drop": 0.05},
+  "selection": {"min_length_ratio": 0.5, "max_length_ratio": 2.0, "max_completion_drop": 0.05,
+                "max_short_increase": 0.05},
   "eval": {
     "tasks": ["hellaswag", "arc_challenge", "mmlu", "truthfulqa_mc2", "winogrande", "gsm8k"],
     "extra": ["ifeval"],

@@ -1,0 +1,15 @@
+{
+  "title": "Light run: Qwen2.5-7B → Llama-3.2-1B on 8,000 training rows",
+  "teacher": "Qwen/Qwen2.5-7B-Instruct",
+  "student_base": "unsloth/Llama-3.2-1B",
+  "student_sft": "vukien2301/llama-3.2-1b-deita-sft-student",
+  "paper": "7b1b",
+  "data": {"limit": 8000},
+  "teacher_dpo": {"lr": 5e-5},
+  "student_pref": {"lr": 1e-6},
+  "twinpath": {"rounds": 2},
+  "eval": {
+    "tasks": ["truthfulqa_mc2", "winogrande"], "extra": [],
+    "models": ["dpo", "dpo_nll", "ctpd_origin", "ctpd_nll", "tp_main", "tp_span", "tp_full", "tp_kd"]
+  }
+}

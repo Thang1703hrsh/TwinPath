@@ -4,10 +4,11 @@ train.jsonl comes from train_prefs. cal, dev and test come from test_prefs, so n
 A row keeps the prompt, the two answers and a flag for pairs whose scores tie. Preference losses skip ties because
 their label is arbitrary. On-policy training only needs prompts and uses every row.
 """
+import argparse
 import collections
 import random
 
-from .config import ROOT, read_json, write_json, write_jsonl
+from .config import ROOT, load, read_json, write_json, write_jsonl
 from .text import normal, prompt_ids, spells_control, tokenizer
 
 
@@ -62,14 +63,18 @@ def prepare(cfg):
     test = load_split(source, "test_prefs")
     train = load_split(source, "train_prefs")
     held_prompts = {normal(p).strip() for p in test["prompt"]}
-    if cfg.data.limit:   # smoke test
+    # Runs on part of the data. The light run keeps every held-out row, so its splits equal those of the full run.
+    if cfg.data.limit:
         train = train.select(range(cfg.data.limit))
-        test = test.select(range(min(len(test), cfg.data.cal+cfg.data.dev+40)))
+    if cfg.data.test:
+        test = test.select(range(min(len(test), cfg.data.cal+cfg.data.dev+cfg.data.test)))
     rows, dropped = clean(train, cfg, skip_ids=overlap["hf_train"], skip_prompts=held_prompts)
     held, held_dropped = clean(test, cfg, skip_ids=overlap["hf_test"], skip_prompts=set())
     random.Random(cfg.seed).shuffle(held)
     a, b = cfg.data.cal, cfg.data.cal+cfg.data.dev
     splits = {"train": rows, "cal": held[:a], "dev": held[a:b], "test": held[b:]}
+    if any(not part for part in splits.values()) or not any(not r["tie"] for r in rows):
+        raise ValueError("Cleaning left an empty split or no labeled training pairs")
     for name, part in splits.items():
         write_jsonl(folder/f"{name}.jsonl", part)
     info = {"train": {"rows": len(train), "kept": len(rows), "ties": sum(r["tie"] for r in rows), "dropped": dropped},
@@ -77,3 +82,14 @@ def prepare(cfg):
             "sizes": {k: len(v) for k, v in splits.items()}}
     write_json(folder/"info.json", info)
     print(info, flush=True)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--pair", required=True)
+    args = parser.parse_args(argv)
+    prepare(load(args.pair))
+
+
+if __name__ == "__main__":
+    main()

@@ -9,16 +9,17 @@ import argparse
 import numpy as np
 import torch
 
-from .config import load, read_jsonl
+from .config import load, read_jsonl, selected_model, write_json
 from .lm import device, free, frozen, token_logps
 from .text import answer_ids, cut, packs, prompt_ids, tokenizer
 
 
 def source(cfg, side, role):
-    """Model name and adapter of one scorer."""
+    """Model name and adapter of one scorer. main is the student after dense training."""
     if side == "teacher":
         return cfg.teacher, None if role == "sft" else cfg.out/"adapters"/f"teacher_{role}"
-    return (cfg.student_sft if role == "sft" else str(cfg.out/"models"/("dpo" if role == "pos" else "dpo_neg"))), None
+    trained = {"pos": "dpo", "neg": "dpo_neg", "main": "tp_main"}
+    return (cfg.student_sft if role == "sft" else str(cfg.out/"models"/trained[role])), None
 
 
 def untied(cfg, split):
@@ -46,11 +47,41 @@ def score(model, items, budget):
     return out
 
 
+def test_log_odds(cfg, students):
+    """Score complete, untied test pairs in identical student tokens, independently of generated answers."""
+    folder = cfg.out/"judge"/"labels"
+    pending = [name for name in students if not (folder/f"{name}.json").exists()]
+    if not pending:
+        return
+    tok = tokenizer(cfg.student_sft)
+    rows = untied(cfg, "test")
+    items, ids = [], []
+    for row, (p, c, r) in zip(rows, views(cfg, "student", rows), strict=True):
+        if c[-1] == r[-1] == tok.eos_token_id and c != r:
+            ids.append(row["id"])
+            items.extend(((p, c), (p, r)))
+    if len(set(ids)) != len(ids):
+        raise ValueError("Repeated prompt ID in labeled test data")
+    print(f"Scoring {len(ids)}/{len(rows)} complete, untied test pairs", flush=True)
+    if not items:
+        return
+    for name in pending:
+        path = cfg.student_sft if name == "sft" else str(cfg.out/"models"/selected_model(cfg, name))
+        model = frozen(path, device())
+        logps = score(model, items, cfg.score.tokens)
+        odds = [float(c.sum(dtype=np.float64)-r.sum(dtype=np.float64)) for c, r in zip(logps[::2], logps[1::2], strict=True)]
+        if not np.isfinite(odds).all():
+            raise ValueError(f"Nonfinite test log odds for {name}")
+        write_json(folder/f"{name}.json", dict(zip(ids, odds, strict=True)))
+        del model
+        free()
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser()
     parser.add_argument("--pair", required=True)
     parser.add_argument("--side", choices=["teacher", "student"], required=True)
-    parser.add_argument("--role", choices=["sft", "pos", "neg"], required=True)
+    parser.add_argument("--role", choices=["sft", "pos", "neg", "main"], required=True)
     parser.add_argument("--shard", default="0/1")
     args = parser.parse_args(argv)
     cfg = load(args.pair)
@@ -85,14 +116,28 @@ def read_scores(cfg, side, role, split):
     parts = {int(f.name.split(".")[2].split("of")[1]) for f in files}
     if len(parts) != 1 or len(files) != parts.pop():
         raise ValueError(f"Incomplete or mixed shards for {side}_{role} {split}: {[f.name for f in files]}")
-    size = sum(len(np.load(f)["row"]) for f in files)
-    out = {"chosen": [None]*size, "rejected": [None]*size}
+    size = 0
     for f in files:
-        data = np.load(f)
-        for key in out:
-            ends = np.cumsum(data[f"{key}_n"])
-            for row, start, stop in zip(data["row"], ends-data[f"{key}_n"], ends):
-                out[key][row] = data[f"{key}_lp"][start:stop]
+        with np.load(f) as shard:
+            size += len(shard["row"])
+    out = {"chosen": [None]*size, "rejected": [None]*size}
+    seen = np.zeros(size, dtype=bool)
+    for f in files:
+        with np.load(f) as data:
+            rows = data["row"]
+            if (np.any(rows < 0) or np.any(rows >= size) or len(np.unique(rows)) != len(rows)
+                    or seen[rows].any()):
+                raise ValueError(f"Duplicate or out-of-range row in {f}")
+            seen[rows] = True
+            for key in out:
+                # Indexing an NpzFile reads the entire member. Slice one in-memory array per side.
+                lengths, flat = data[f"{key}_n"], data[f"{key}_lp"]
+                if (len(lengths) != len(rows) or np.any(lengths <= 0) or lengths.sum() != len(flat)
+                        or not np.isfinite(flat).all()):
+                    raise ValueError(f"Invalid {key} token scores in {f}")
+                ends = np.cumsum(lengths)
+                for row, start, stop in zip(rows, ends-lengths, ends, strict=True):
+                    out[key][row] = flat[start:stop]
     return out
 
 

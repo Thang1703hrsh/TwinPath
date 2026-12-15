@@ -40,6 +40,7 @@ def event_map(cfg):
 def main(argv=None):
     parser = argparse.ArgumentParser()
     parser.add_argument("--pair", required=True)
+    parser.add_argument("--origin-only", action="store_true", help="skip estimates requiring trained student scorers")
     args = parser.parse_args(argv)
     cfg = load(args.pair)
     w = cfg.weights
@@ -47,12 +48,13 @@ def main(argv=None):
     events = event_map(cfg)
     student_bytes, teacher_bytes = events.byte_lengths("student"), events.byte_lengths("teacher")
     rows = untied(cfg, "train")
-    lp = {(side, role): read_scores(cfg, side, role, "train")
-          for side in ("teacher", "student") for role in ("sft", "pos", "neg")}
-    out = {v: {f"{key}_{x}": [] for key in ("chosen", "rejected") for x in ("w", "n", "ref")} for v in VARIANTS}
-    rng = np.random.default_rng(cfg.seed)
-    stats = {"spans": 0, "single-token spans": 0, "clamped": {v: [0, 0] for v in VARIANTS if v != "random"}, "z": {}}
-    samples = {v: [] for v in ("origin", "student_est", "teacher_student")}
+    variants = ("origin",) if args.origin_only else VARIANTS
+    sides = ("teacher",) if args.origin_only else ("teacher", "student")
+    lp = {(side, role): read_scores(cfg, side, role, "train") for side in sides for role in ("sft", "pos", "neg")}
+    out = {v: {f"{key}_{x}": [] for key in ("chosen", "rejected") for x in ("w", "n", "ref")} for v in variants}
+    rng = np.random.default_rng(cfg.train_seed)
+    stats = {"spans": 0, "single-token spans": 0, "clamped": {v: [0, 0] for v in variants if v != "random"}, "z": {}}
+    samples = {v: [] for v in ("origin", "student_est", "teacher_student") if v in variants}
 
     def weigh(z, mu):
         return w.k*np.exp(mu*np.clip(z, w.low, w.high))
@@ -63,24 +65,31 @@ def main(argv=None):
             s_span, t_span, count = align(sids, tids, student_bytes, teacher_bytes, cfg.data.max_answer)
             size = np.bincount(s_span, minlength=count)
             T = lambda role: totals(lp["teacher", role][key][i], t_span, count)
-            S = lambda role: totals(lp["student", role][key][i], s_span, count)
-            teacher_sft, student_sft = T("sft"), S("sft")
-            z = {"origin": T("pos")-T("neg"), "student_est": S("pos")-S("neg"),
-                 "teacher_student": teacher_sft-student_sft}
-            span = {"origin": weigh(z["origin"], mu), "student_est": weigh(z["student_est"], mu),
-                    "teacher_student": weigh(z["teacher_student"], mu),
-                    "random": rng.uniform(-1.0, 1.0, count)}
-            span["average"] = span["origin"]/np.maximum(size, 1)
-            span["student_ref"] = span["origin"]
-            reference = {v: teacher_sft for v in span} | {"student_ref": student_sft}
-            # TIS-DPO works on single student tokens, with the student as its own reference.
-            token_z = (np.asarray(lp["student", "pos"][key][i], np.float64)
-                       -np.asarray(lp["student", "neg"][key][i], np.float64))[:len(s_span)]
-            token_w = weigh(token_z, mu)
-            token_ref = float(token_w @ np.asarray(lp["student", "sft"][key][i], np.float64)[:len(s_span)])
-            for v in VARIANTS:
+            teacher_sft = T("sft")
+            z = {"origin": T("pos")-T("neg")}
+            span = {"origin": weigh(z["origin"], mu)}
+            refs = {"origin": teacher_sft}
+            if not args.origin_only:
+                S = lambda role: totals(lp["student", role][key][i], s_span, count)
+                student_sft = S("sft")
+                z["student_est"] = S("pos")-S("neg")
+                z["teacher_student"] = teacher_sft-student_sft
+                span["student_est"] = weigh(z["student_est"], mu)
+                span["teacher_student"] = weigh(z["teacher_student"], mu)
+                span["random"] = rng.uniform(-1., 1., count)
+                span["average"] = span["origin"]/np.maximum(size, 1)
+                span["student_ref"] = span["origin"]
+                refs = {v: teacher_sft for v in span} | {"student_ref": student_sft}
+                # TIS-DPO works on single student tokens, with the student as its own reference.
+                token_z = (np.asarray(lp["student", "pos"][key][i], np.float64)
+                           -np.asarray(lp["student", "neg"][key][i], np.float64))[:len(s_span)]
+                token_w = weigh(token_z, mu)
+                token_ref = float(token_w @ np.asarray(lp["student", "sft"][key][i], np.float64)[:len(s_span)])
+                stats["clamped"]["tisdpo"][0] += int((token_z < w.low).sum())
+                stats["clamped"]["tisdpo"][1] += int((token_z > w.high).sum())
+            for v in variants:
                 values = token_w if v == "tisdpo" else span[v][s_span]
-                ref = token_ref if v == "tisdpo" else float(span[v] @ reference[v])
+                ref = token_ref if v == "tisdpo" else float(span[v] @ refs[v])
                 out[v][f"{key}_w"].append(values.astype(np.float32))
                 out[v][f"{key}_n"].append(len(values))
                 out[v][f"{key}_ref"].append(ref)
@@ -92,8 +101,6 @@ def main(argv=None):
                 stats["clamped"][v][1] += int(high.sum())
                 if i % 50 == 0:
                     samples[v].append(z[v])
-            stats["clamped"]["tisdpo"][0] += int((token_z < w.low).sum())
-            stats["clamped"]["tisdpo"][1] += int((token_z > w.high).sum())
         if (i+1) % 10000 == 0:
             print(f"{i+1}/{len(rows)} pairs", flush=True)
     folder = cfg.out/"weights"

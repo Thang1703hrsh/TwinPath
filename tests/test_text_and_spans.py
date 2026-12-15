@@ -1,6 +1,7 @@
 """Shared events, aligned spans, data cleaning and answer conventions."""
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 import torch
@@ -114,6 +115,12 @@ class SpansTest(unittest.TestCase):
 
 
 class DataTest(unittest.TestCase):
+    def test_entry_point_prepares_the_requested_pair(self):
+        with patch.object(data, "load") as load, patch.object(data, "prepare") as prepare:
+            data.main(["--pair", "14b8b"])
+            load.assert_called_once_with("14b8b")
+            prepare.assert_called_once_with(load.return_value)
+
     def test_cleaning_rules(self):
         with tempfile.TemporaryDirectory() as root:
             cfg = config(root)

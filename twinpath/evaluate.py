@@ -8,8 +8,10 @@ import argparse
 import json
 import time
 
-from .config import load, read_json, write_json
-from .text import TEMPLATE_DATE, tokenizer
+from .config import load, local, read_json, selected_model, write_json
+from .generate import leave
+from .paper import TASKS as PAPER_TASKS
+from .text import END_TOKENS, TEMPLATE_DATE, tokenizer
 
 TASKS = {"hellaswag": (10, "acc_norm,none"), "arc_challenge": (25, "acc_norm,none"), "mmlu": (5, "acc,none"),
          "truthfulqa_mc2": (0, "acc,none"), "winogrande": (5, "acc,none"), "gsm8k": (5, "exact_match,strict-match"),
@@ -32,15 +34,18 @@ def source(cfg, name):
 
 
 def dated_tokenizer(cfg, path):
-    """A copy of the tokenizer whose chat template uses the fixed date of text.py instead of today's date."""
+    """A copy of the tokenizer with the fixed date and the end token of text.py, where the original differs."""
     tok = tokenizer(path)
-    if not tok.chat_template or "strftime_now" not in tok.chat_template:
-        return path
+    dated = tok.chat_template and "strftime_now" in tok.chat_template
+    if not dated and path not in END_TOKENS:
+        return local(path)
     from transformers import AutoTokenizer
     target = cfg.out/"tokenizers"/str(path).replace("/", "_")
     if not target.exists():
-        copy = AutoTokenizer.from_pretrained(path)
-        copy.chat_template = f'{{%- set date_string = "{TEMPLATE_DATE}" %}}\n'+copy.chat_template
+        copy = AutoTokenizer.from_pretrained(local(path))
+        if dated:
+            copy.chat_template = f'{{%- set date_string = "{TEMPLATE_DATE}" %}}\n'+copy.chat_template
+        copy.eos_token = tok.eos_token
         copy.save_pretrained(target)
     return str(target)
 
@@ -54,8 +59,8 @@ def evaluate(cfg, name, tasks, limit=None):
     todo = [t for t in tasks if not (folder/f"{t}.json").exists()]
     if not todo:
         return
-    path, adapter = source(cfg, name)
-    options = dict(pretrained=str(path), tokenizer=dated_tokenizer(cfg, path), dtype="bfloat16", add_bos_token=False,
+    path, adapter = source(cfg, selected_model(cfg, name))
+    options = dict(pretrained=local(path), tokenizer=dated_tokenizer(cfg, path), dtype="bfloat16", add_bos_token=False,
                    max_model_len=8192, gpu_memory_utilization=.85, enable_prefix_caching=True, seed=cfg.seed)
     if adapter:
         options |= dict(lora_local_path=str(adapter), max_lora_rank=cfg.teacher_dpo.rank)
@@ -84,10 +89,10 @@ def evaluate(cfg, name, tasks, limit=None):
 def summary(cfg, name):
     """{task: percentage} of a finished evaluation, and the six-task mean of the paper's tables."""
     folder = cfg.out/"eval"/name
-    out = {t: 100*read_json(folder/f"{t}.json")["value"] for t in TASKS if (folder/f"{t}.json").exists()}
-    six = cfg.eval.tasks
-    if all(t in out for t in six):
-        out["average"] = sum(out[t] for t in six)/len(six)
+    out = {t: 100*read_json(folder/f"{t}.json")["value"] for t in [*cfg.eval.tasks, *cfg.eval.extra]
+           if (folder/f"{t}.json").exists()}
+    if all(t in out for t in PAPER_TASKS):
+        out["average"] = sum(out[t] for t in PAPER_TASKS)/len(PAPER_TASKS)
     return out
 
 
@@ -104,3 +109,4 @@ def main(argv=None):
 
 if __name__ == "__main__":
     main()
+    leave()

@@ -1,8 +1,10 @@
 """Span weights, preference losses, teacher readings, the TwinPath target and both trainers, on tiny models."""
 import math
 import random
+import shutil
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 import torch
@@ -10,9 +12,10 @@ import torch.nn.functional as F
 
 from tests.helpers import CORPUS, config, rows, write_data
 from twinpath import config as settings
-from twinpath import dense, prefs, read, score, weights
+from twinpath import analysis, dense, prefs, read, sample, score, weights
 from twinpath.events import event_probs
 from twinpath.lm import Updater, frozen, schedule
+from twinpath.spans import preference_weights
 from twinpath.text import answer_ids, prompt_ids, stop_ids, tokenizer
 
 CPU = torch.device("cpu")
@@ -34,7 +37,7 @@ class TinyRun(unittest.TestCase):
         cls.temp = tempfile.TemporaryDirectory()
         cls.cfg = config(cls.temp.name)
         cls.patched = settings.load
-        for module in (score, prefs, weights, read, dense):
+        for module in (score, prefs, weights, read, dense, sample):
             module.load = lambda pair, cfg=cls.cfg: cfg
         write_data(cls.cfg, train=rows(12, 1), cal=rows(2, 2), dev=rows(2, 3), test=rows(2, 4))
         for side in ("teacher", "student"):
@@ -48,7 +51,7 @@ class TinyRun(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
-        for module in (score, prefs, weights, read, dense):
+        for module in (score, prefs, weights, read, dense, sample):
             module.load = cls.patched
         cls.temp.cleanup()
 
@@ -61,6 +64,23 @@ class TinyRun(unittest.TestCase):
             answer = answer_ids(tok, data[i]["rejected"])[:cfg.data.max_answer]
             want = logps(cfg.out/"models/dpo", prompt_ids(tok, data[i]["prompt"]), answer)
             np.testing.assert_allclose(got["rejected"][i], want, atol=1e-3)
+
+    def test_test_odds_use_complete_untied_pairs_and_match_direct_scores(self):
+        cfg = self.cfg
+        test = settings.read_jsonl(cfg.out/"data/test.jsonl")
+        pair = test[0] | {"chosen": "Good.", "rejected": "Bad."}
+        try:
+            write_data(cfg, test=[pair, pair | {"id": "tie", "tie": True},
+                                  pair | {"id": "long", "chosen": "Hello world " * 100}])
+            score.test_log_odds(cfg, ["sft", "dpo"])
+            for name, path in (("sft", cfg.student_sft), ("dpo", cfg.out/"models/dpo")):
+                got = settings.read_json(cfg.out/"judge/labels"/f"{name}.json")
+                self.assertEqual(list(got), [pair["id"]])
+                p, c, r = score.views(cfg, "student", [pair])[0]
+                self.assertAlmostEqual(got[pair["id"]], logps(path, p, c).sum()-logps(path, p, r).sum(), places=4)
+            self.assertEqual(analysis.label_agreement(cfg)[0][1], 1)
+        finally:
+            write_data(cfg, test=test)
 
     def test_weight_variants_match_a_direct_calculation(self):
         cfg, w = self.cfg, self.cfg.weights
@@ -143,11 +163,75 @@ class TinyRun(unittest.TestCase):
                 torch.testing.assert_close(ours[n], p.grad, atol=1e-3, rtol=1e-2)
         self.assertEqual(side, "student")
 
+    def test_light_weights_require_only_teacher_scores_and_match_full(self):
+        path = self.cfg.out/"weights/origin.npz"
+        with np.load(path) as archive:
+            expected = dict(archive)
+        with patch.object(weights, "read_scores", wraps=weights.read_scores) as read_scores:
+            weights.main(["--pair", "tiny", "--origin-only"])
+        self.assertEqual({call.args[1] for call in read_scores.call_args_list}, {"teacher"})
+        with np.load(path) as archive:
+            for key, values in expected.items():
+                np.testing.assert_array_equal(archive[key], values)
+
     def test_reverse_swaps_the_answers(self):
         a, _ = prefs.examples(self.cfg, "dpo")
         b, _ = prefs.examples(self.cfg, "dpo_neg")
         self.assertEqual([x[1] for x in a], [x[4] for x in b])
         self.assertEqual([x[3] for x in a], [x[6] for x in b])
+
+    def test_span_and_ctpd_controls_train_with_chosen_nll(self):
+        cfg = self.cfg
+        data, _ = prefs.examples(cfg, "tp_span")
+        model = frozen(cfg.student_sft, CPU)
+        m, nll = prefs.margins(model, data, cfg.student_pref.beta, nll=True)
+        torch.testing.assert_close(m, torch.zeros_like(m), atol=2e-5, rtol=0)
+        self.assertTrue(any(np.any(row[2] != 1) for row in data))
+        ctpd, _ = prefs.examples(cfg, "ctpd_origin")
+        control, _ = prefs.examples(cfg, "ctpd_nll")
+        original, _ = prefs.margins(model, ctpd, cfg.student_pref.beta)
+        baseline, same = prefs.margins(model, control, cfg.student_pref.beta, nll=True)
+        torch.testing.assert_close(original, baseline, atol=2e-5, rtol=1e-5)
+        torch.testing.assert_close(same, nll)
+        for name in ("tp_span", "ctpd_nll", "ctpd_nll_lr2", "dpo_lr2"):
+            prefs.main(["--pair", "tiny", "--job", name])
+            record = settings.read_json(cfg.out/"logs"/f"{name}.summary.json")
+            self.assertTrue(math.isfinite(record["final_loss"]))
+            self.assertEqual(record["updates"], 6)
+            if name.endswith("_lr2"):
+                self.assertEqual(record["settings"]["lr"], cfg.control_lrs[1])
+
+    def test_full_candidate_starts_from_the_dense_model_and_uses_it_as_reference(self):
+        cfg = self.cfg
+        main = cfg.out/"models/tp_main"
+        if not main.exists():   # any trained student can stand in for the dense model
+            shutil.copytree(cfg.out/"models/dpo", main)
+        score.main(["--pair", "tiny", "--side", "student", "--role", "main"])
+        full, side = prefs.examples(cfg, "tp_full")
+        span, _ = prefs.examples(cfg, "tp_span")
+        self.assertEqual(side, "student")
+        for a, b in zip(full, span, strict=True):   # the same answers and weights, but another reference
+            self.assertEqual((a[0], a[1], a[4]), (b[0], b[1], b[4]))
+            np.testing.assert_array_equal(a[2], b[2])
+            np.testing.assert_array_equal(a[5], b[5])
+        self.assertTrue(any(a[3] != b[3] for a, b in zip(full, span)))
+        margin, _ = prefs.margins(frozen(main, CPU), full, cfg.student_pref.beta)
+        torch.testing.assert_close(margin, torch.zeros_like(margin), atol=2e-5, rtol=0)
+        with patch.object(cfg.student_pref, "lr", 0.):   # without updates the result is the starting model
+            prefs.main(["--pair", "tiny", "--job", "tp_full"])
+        start, end = (frozen(cfg.out/"models"/name, CPU).state_dict() for name in ("tp_main", "tp_full"))
+        for key in start:
+            torch.testing.assert_close(end[key], start[key])
+
+    def test_zero_teacher_weight_matches_dpo_nll_away_from_initialization(self):
+        cfg = self.cfg
+        with patch.object(cfg.span, "strength", 0.):
+            span, _ = prefs.examples(cfg, "tp_span")
+        control, _ = prefs.examples(cfg, "dpo_nll")
+        model = frozen(cfg.out/"models/dpo", CPU)
+        a = prefs.margins(model, span, cfg.student_pref.beta, nll=True)
+        b = prefs.margins(model, control, cfg.student_pref.beta, nll=True)
+        torch.testing.assert_close(a, b, atol=2e-5, rtol=1e-5)
 
     def test_trained_models_prefer_the_chosen_answer_more(self):
         cfg = self.cfg
@@ -168,42 +252,119 @@ class TinyRun(unittest.TestCase):
         folder = cfg.out/"paths"
         size = -(-len(train)//(cfg.twinpath.rounds*cfg.twinpath.batch))*cfg.twinpath.batch
         ranges = [order[a:a+size] for a in range(0, len(order), size)]
-        sets = {"r1": (ranges[0], 1), "r2": (ranges[1], 1), "pair": (ranges[0][:len(ranges[0])//2], 2)}
-        for name, (index, draws) in sets.items():
+        sets = {"r1": (ranges[0], 1, 0), "r2": (ranges[1], 1, 0), "pair": (ranges[0][:len(ranges[0])//2], 2, 0),
+                "t1": (ranges[0], 1, 3), "t2": (ranges[1], 1, 3), "b1": (ranges[0], 1, 5),
+                "b2": (ranges[1], 1, 5), "k2": (ranges[1], 1, 6)}
+        for name, (index, draws, shift) in sets.items():
             lines = [{"id": train[i]["id"], "prompt": train[i]["prompt"],
-                      "paths": [answer_ids(tok, texts[(i*draws+k) % 40])[:cfg.twinpath.horizon] for k in range(draws)]}
-                     for i in index]
+                      "paths": [answer_ids(tok, texts[(i*draws+k+shift) % 40])[:cfg.twinpath.horizon]
+                                for k in range(draws)]} for i in index]
             settings.write_jsonl(folder/f"{name}.jsonl", lines)
         settings.write_jsonl(folder/"cal.jsonl", [{"id": str(i), "prompt": f"Q{i}?", "paths": [answer_ids(tok, CORPUS[i])]}
                                                   for i in range(4)])
-        for name in (*sets, "cal"):
-            for shard in ("0/2", "1/2"):
-                read.main(["--pair", "tiny", "--set", name, "--shard", shard])
+        states, graphs = read.final_states, []
+
+        def observed(*args):
+            out = states(*args)
+            graphs.append(out.requires_grad)
+            return out
+        with patch.object(read, "final_states", observed):
+            for name in (*sets, "k1", "cal"):
+                for shard in ("0/2", "1/2"):
+                    read.main(["--pair", "tiny", "--set", name, "--shard", shard])
+        self.assertTrue(graphs and not any(graphs))   # a stored graph would fill the GPU with a real teacher
         self.check_reading(cfg, "r1")
-        cfg.twinpath.epochs = 1
         self.check_gradient(cfg)
-        for job in ("tp_a1", "tp_a3_kd"):
+        self.check_joined_sets(cfg, tok)
+        for job in ("tp_a1", "tp_a3_kd", "tp_twin", "tp_twin_stop"):
             dense.main(["--pair", "tiny", "--job", job])
             learned = settings.read_json(cfg.out/"logs"/f"{job}.summary.json")["unseen"]
             self.assertTrue(math.isfinite(learned["gap"]) and learned["prior"] > 0, job)
-        settings.write_json(cfg.out/"select.json", {"chosen": "tp_a1", "alpha": 1.0, "kd": 0.0})
+        bounded = vars(cfg.twinpath.grid.tp_bounded)
+        settings.write_json(cfg.out/"select.json", {"chosen": "tp_bounded", **bounded})
         for job in ("tp_joint", "tp_pair", "tp_main_r1", "tp_main"):
             dense.main(["--pair", "tiny", "--job", job])
         main = settings.read_json(cfg.out/"logs/tp_main.summary.json")
-        self.assertEqual((main["set"], main["updates"]), ("r2", len(ranges[1])))
+        for k in ("max_shift", "lr"):
+            self.assertEqual(main["options"][k], bounded[k])
+        records = settings.read_json(cfg.out/"models/tp_main/training.json")["records"]
+        self.assertTrue(0 < max(r["lr"] for r in records) <= bounded["lr"])
+        self.assertEqual((main["sets"], main["updates"]), (["r2"], len(ranges[1])))
         self.assertTrue((cfg.out/"models/tp_main/model.safetensors").exists())
         scores = settings.read_json(cfg.out/"logs/path_scores.json")
         self.assertEqual(len(scores["raw"]), 4)
+        settings.write_json(cfg.out/"select.json", {"chosen": "tp_twin_stop", **vars(cfg.twinpath.grid.tp_twin_stop)})
+        for job, used in (("tp_kd_r1", ["k1", "b1"]), ("tp_nll", ["t1"]), ("tp_main_r1", ["r1", "t1"]),
+                          ("tp_main", ["r2", "t2"]), ("tp_kd", ["k2", "b2"])):
+            dense.main(["--pair", "tiny", "--job", job])
+            summary = settings.read_json(cfg.out/"logs"/f"{job}.summary.json")
+            self.assertEqual((summary["sets"], summary["prompts"]), (used, len(ranges[used[0][1] == "2"])))
+            self.assertEqual(summary["options"]["stop_anchor"], .5)
+        main, control = [settings.read_json(cfg.out/f"models/{name}/training.json") for name in ("tp_main", "tp_kd")]
+        self.assertEqual(control["start"], str(cfg.out/"models/tp_kd_r1"))
+        self.assertEqual(control["options"], main["options"] | {"alpha": 0.})
+        self.assertEqual([r["lr"] for r in control["records"]], [r["lr"] for r in main["records"]])
+        for name in ("k1", "k2", "b1", "b2"):
+            self.assertFalse(settings.read_json(cfg.out/f"reads/{name}.0of2.json")["adapted teacher"])
+            data, _ = read.readings(cfg, name, len(ranges[0]))
+            np.testing.assert_equal(data["p0"], data["p1"])
+        before = settings.read_jsonl(folder/"b2.jsonl")
+        settings.write_jsonl(folder/"b2.jsonl", before[:-1])
+        subset, *_ = dense.load_sets(cfg, [("r2", True), ("t2", False)], tok, matched=True)
+        self.assertEqual(len(subset), len(before)-1)
+        settings.write_jsonl(folder/"b2.jsonl", before)
+
+    def check_joined_sets(self, cfg, tok):
+        """Sets joined by prompt keep every path with its own readings, and the direction of its divergence."""
+        groups, data, starts = dense.load_sets(cfg, [("r1", True), ("t1", False)], tok)
+        for name, at, reverse in (("r1", 0, True), ("t1", 1, False)):
+            rows_ = settings.read_jsonl(cfg.out/"paths"/f"{name}.jsonl")
+            own, begins = read.readings(cfg, name, len(rows_))
+            for k, (row, group) in enumerate(zip(rows_, groups, strict=True)):
+                prompt, path, number, flag = group[at]
+                self.assertEqual((prompt, path, flag), (prompt_ids(tok, row["prompt"]), row["paths"][0], reverse))
+                for key in ("t", "ids", "p0", "p1"):
+                    np.testing.assert_array_equal(data[key][starts[number]:starts[number+1]], own[key][begins[k]:begins[k+1]])
+
+    def test_teacher_answers_become_student_paths(self):
+        cfg = self.cfg
+        teacher, student = tokenizer(cfg.teacher), tokenizer(cfg.student_sft)
+        first, last = sample.parts(cfg, sample.chosen_order(cfg))[0]
+        count = last-first
+        emoji = teacher.encode("One 🙂", add_special_tokens=False)
+        special = [{"ids": teacher.encode("Cut here", add_special_tokens=False), "ended": False},
+                   {"ids": emoji[:-1], "ended": False},                                    # half a character at the end
+                   {"ids": [teacher.convert_tokens_to_ids("<u>"), *emoji, teacher.eos_token_id], "ended": True},
+                   {"ids": [teacher.eos_token_id], "ended": True}]                          # nothing but the end
+        found = [[special[i] if i < 4 else {"ids": answer_ids(teacher, CORPUS[i % len(CORPUS)]), "ended": True}]
+                 for i in range(count)]
+        given = []
+
+        def fake(model, prompts, **options):
+            given.append((model, len(prompts), options["adapter"]))
+            return found
+        with patch.object(sample, "generate", fake):
+            for name in ("t1", "b1"):
+                sample.main(["--pair", "tiny", "--set", name])
+        self.assertEqual(given, [(cfg.teacher, count, cfg.out/"adapters/teacher_pos"), (cfg.teacher, count, None)])
+        lines = settings.read_jsonl(cfg.out/"paths/t1.jsonl")
+        self.assertEqual(len(lines), count-2)   # a control token and an empty answer cannot be carried over
+        texts = [student.decode(r["paths"][0], clean_up_tokenization_spaces=False) for r in lines]
+        self.assertEqual(texts[:3], ["Cut here", "One ", CORPUS[4]+"<eos>"])
+        self.assertEqual(settings.read_json(cfg.out/"paths/t1.info.json")["unreadable"], 2)
 
     def check_gradient(self, cfg):
         """A small step along the gradient lowers the loss by the predicted amount, so training moves towards q."""
-        prompts, data, starts = dense.load_set(cfg, "r1", tokenizer(cfg.student_sft))
         reference, model = frozen(cfg.student_sft, CPU), frozen(cfg.student_sft, CPU).requires_grad_(True)
-        for options in ({"alpha": 3.0, "kd": 0.0}, {"alpha": 1.0, "kd": 1.0}):
-            options |= {"joint": False, "pair": False, "floor": 1e-4, "beta": .1}
+        for options in ({"alpha": 3.0, "kd": 0.0}, {"alpha": 1.0, "kd": 1.0},
+                        {"alpha": 1.0, "kd": 1.0, "divergence": "reverse"},
+                        {"alpha": 1.0, "kd": 1.0, "divergence": "reverse", "paths": "twin"},
+                        {"alpha": 1.0, "kd": 1.0, "paths": "teacher", "nll": True}):
+            options |= {"joint": False, "floor": 1e-4}
+            prompts, data, starts = dense.load_sets(cfg, dense.sets_of(options, 1), tokenizer(cfg.student_sft))
             batch = dense.Batch(model, reference, data, starts, read.event_map(cfg), options, 64)
             items = [x for group in prompts[:4] for x in group]
-            mean = lambda: batch(items)[0][0].mean()
+            mean = lambda: batch(items)[0][-1].mean()
             model.zero_grad(set_to_none=True)
             loss = mean()
             self.assertGreater(loss.item(), 0)
@@ -245,6 +406,23 @@ class TinyRun(unittest.TestCase):
 
 
 class TargetTest(unittest.TestCase):
+    def test_bounded_evidence_preserves_shared_prefix_stop_and_unaligned_tail(self):
+        # Two student tokens form each teacher span. The common prefix ends inside the first one.
+        student, teacher = [1,1,1,1,1,1,0], [2,2,2,0]
+        sizes = np.array([0,1,2])
+        def weights(sign, limit, change):
+            return preference_weights(student, teacher, sizes, sizes, np.zeros(4), change, sign=sign,
+                                      prefix=1, limit=limit, strength=.25, scale=.3)
+        change = np.array([10., 3., -3., 5.])
+        w = weights(1, 7, change)
+        self.assertTrue(np.all(w[:2] == 1) and w[-1] == 1)
+        self.assertTrue(np.all(w[2:4] > 1) and np.all(w[4:6] < 1))
+        self.assertTrue(np.all((w >= .5) & (w <= 1.5)))
+        self.assertAlmostEqual(w.sum(), 7.)
+        np.testing.assert_allclose(w + weights(-1, 7, change), 2.)
+        np.testing.assert_allclose(weights(1, 7, np.zeros(4)), 1.)
+        np.testing.assert_allclose(weights(1, 5, change), 1.)
+
     def setUp(self):
         torch.manual_seed(0)
         self.size, self.eos = 12, 11
@@ -297,6 +475,17 @@ class TargetTest(unittest.TestCase):
         self.assertAlmostEqual(joint[0, 0].item(), .1/(.1+.45*1.8**3+.45*.2**3), places=4)
         torch.testing.assert_close(split[0, 1:]/split[0, 1:].sum(), joint[0, 1:]/joint[0, 1:].sum())
 
+    def test_stop_anchor_preserves_conditional_distribution(self):
+        base, p0, p1 = self.random(12)
+        options = dict(alpha=1., kd=1., floor=1e-4, joint=False)
+        plain = self.tilt(base, p0, p1, **options).exp()
+        mixed = self.tilt(base, p0, p1, stop_anchor=.5, **options).exp()
+        torch.testing.assert_close(mixed.sum(1), torch.ones(len(base)))
+        torch.testing.assert_close(mixed[:, self.stop].sum(1), .5*(plain+base.exp())[:, self.stop].sum(1))
+        for mask in (self.stop, ~self.stop):
+            normalize = lambda v: v[:, mask]/v[:, mask].sum(1, keepdim=True)
+            torch.testing.assert_close(normalize(mixed), normalize(plain))
+
     def test_unlisted_events_count_as_unchanged(self):
         base, p0, p1 = self.random(4)
         ids = torch.stack([torch.tensor([11, 0, 1]) for _ in range(4)])
@@ -306,13 +495,35 @@ class TargetTest(unittest.TestCase):
         d[:, 2:11] = 0
         torch.testing.assert_close(got, (base+d[:, self.event]).log_softmax(-1), atol=1e-4, rtol=1e-4)
 
+    def test_kd_preserves_reference_odds_in_the_unlisted_mass(self):
+        event = torch.arange(4)
+        base = torch.tensor([[.1, .2, .3, .4]]).log()
+        for joint in (False, True):
+            got = dense.tilted(base, torch.tensor([[0, 3]]), torch.tensor([[.1, .6]]), torch.tensor([[.2, .2]]),
+                               event, event == 3, 4, 3, alpha=1., kd=1., floor=1e-9, joint=joint)
+            torch.testing.assert_close(got.exp(), torch.tensor([[.2, .24, .36, .2]]))
+
+    def test_bounded_tilt_limits_both_stop_and_continuation(self):
+        base = torch.full((1, 3), 1/3).log()
+        event = torch.arange(3)
+        got = dense.tilted(base, event[None], torch.tensor([[.001, .998, .001]]), torch.tensor([[.5, .001, .499]]),
+                           event, event == 2, 3, 2, alpha=1., kd=0., floor=1e-4, joint=False, max_shift=1.5)
+        self.assertAlmostEqual((got[0, 0]-got[0, 1]).item(), 3., places=5)
+        self.assertAlmostEqual((torch.logit(got[0, 2].exp())-torch.logit(base[0, 2].exp())).item(), 1.5, places=5)
+
     def test_pair_loss_is_stationary_at_the_scaled_score(self):
-        score_ = torch.tensor([1.0, -.5, .3, .8])
-        logp = (2.0*score_).requires_grad_(True)
-        zero = torch.zeros(4)
-        terms = (zero, zero, zero, logp, zero, score_, zero)
-        dense.pair_terms(terms, torch.arange(4), [None]*4, {"alpha": 2.0, "beta": .1}).sum().backward()
-        self.assertLess(logp.grad.abs().max().item(), 1e-7)
+        goal, base = torch.tensor([1.0, -.5, .3, .8, 2.0]), torch.tensor([.1, .2, -.3, 0., 1.])
+        items = [([1], None), ([1], None), ([2], None), ([3], None), ([3], None)]   # the second prompt has one answer
+        zero = torch.zeros(5)
+        for logp, still in ((goal.clone(), True), (base.clone(), False)):
+            logp.requires_grad_(True)
+            loss = dense.pair_terms((zero, zero, zero, logp, base, goal), torch.arange(5), items, .1)
+            self.assertEqual(len(loss), 2)
+            loss.sum().backward()
+            self.assertEqual(logp.grad.abs().max().item() < 1e-7, still)
+            self.assertEqual(logp.grad[2].item(), 0)
+            if not still:   # the preferred answer of a prompt becomes more likely
+                self.assertTrue(logp.grad[0] < 0 < logp.grad[1] and logp.grad[3] > 0 > logp.grad[4])
 
 
 class UpdaterTest(unittest.TestCase):

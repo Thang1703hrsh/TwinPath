@@ -33,3 +33,32 @@ def align(student, teacher, student_bytes, teacher_bytes, limit):
 def totals(values, span, count):
     """Sum of per-token values in every span."""
     return np.bincount(span, weights=np.asarray(values, dtype=np.float64)[:len(span)], minlength=count)
+
+
+def preference_weights(student, teacher, student_bytes, teacher_bytes, before, after, *,
+                       prefix, limit, sign, strength, scale):
+    """Redistribute credit within one answer, using the teacher's mean log shift on each aligned span.
+
+    Keep unit weights on a shared prefix, EOS and unaligned tails. Only whole spans beyond the common
+    student prefix participate. Center after broadcasting to the student, so the total token weight
+    stays equal to the answer length regardless of how either tokenizer segments the text.
+    """
+    if not (0 <= strength < 0.5 and 0 < scale < np.inf and sign in (-1, 1)):
+        raise ValueError("Invalid span strength, scale or preference direction")
+    weights = np.ones(min(limit, len(student)), dtype=np.float32)
+    if len(before) != min(limit, len(teacher)) or len(after) != len(before):
+        raise ValueError("Teacher scores do not match the capped answer")
+    if not strength or prefix >= len(weights):
+        return weights
+    s, t, count = align(student, teacher, student_bytes, teacher_bytes, limit)
+    if not count:
+        return weights
+    # Skip an entire span if the divergence is inside it. The last ID of a complete answer is EOS.
+    start = 0 if prefix == 0 else np.searchsorted(s, s[min(prefix, len(s))-1], side="right")
+    end = min(len(s), len(student)-1)
+    if end-start < 2:
+        return weights
+    shift = (totals(after, t, count)-totals(before, t, count))/np.bincount(t, minlength=count)
+    evidence = sign*np.tanh(shift[s[start:end]]/scale)
+    weights[start:end] += strength*(evidence-evidence.mean())
+    return weights

@@ -9,13 +9,20 @@ from functools import lru_cache
 
 from transformers import AutoConfig, AutoTokenizer, GenerationConfig
 
+from .config import local
+
 # Some templates print today's date. A fixed one keeps the prompts of every run identical.
 TEMPLATE_DATE = "26 Jul 2024"
+
+# The chat template of these models closes an answer with a token that their settings do not declare as an end token.
+END_TOKENS = {"vukien2301/llama-3.2-1b-deita-sft-student": "<|eot_id|>"}
 
 
 @lru_cache(maxsize=None)
 def tokenizer(name):
-    tok = AutoTokenizer.from_pretrained(name)
+    tok = AutoTokenizer.from_pretrained(local(name))
+    if name in END_TOKENS:
+        tok.eos_token = END_TOKENS[name]
     if tok.eos_token_id is None:
         raise ValueError(f"{name} defines no end-of-answer token")
     return tok
@@ -27,7 +34,7 @@ def stop_ids(name):
     ids = {tokenizer(name).eos_token_id}
     for source in (AutoConfig, GenerationConfig):
         try:
-            extra = source.from_pretrained(name).eos_token_id
+            extra = source.from_pretrained(local(name)).eos_token_id
         except OSError:
             continue
         ids |= set(extra if isinstance(extra, (list, tuple)) else [extra] if extra is not None else [])

@@ -60,12 +60,13 @@ def config(root, **changes):
     student, teacher = checkpoints(root)
     small = {"teacher": teacher, "student_base": student, "student_sft": student, "paper": "14b8b", "title": "tiny",
              "data": {"max_prompt": 64, "max_answer": 40, "cal": 2, "dev": 2},
-             "score": {"tokens": 400},
+             "score": {"tokens": 400}, "control_lrs": [1e-3, 5e-4],
              "teacher_dpo": {"rank": 4, "lr": 5e-2, "batch": 2, "tokens": 400},
              "student_pref": {"lr": 1e-3, "batch": 2, "tokens": 400},
              "twinpath": {"lr": 2e-3, "tokens": 400, "chunk": 64, "batch": 1, "rounds": 2, "horizon": 24, "top_k": 32}}
     cfg = namespace(merge(merge(read("defaults"), small), changes))
     cfg.pair, cfg.out, cfg.raw = "tiny", Path(root)/"out", {}
+    cfg.train_seed, cfg.run_name = cfg.seed, cfg.pair
     return cfg
 
 

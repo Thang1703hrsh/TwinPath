@@ -1,22 +1,59 @@
 """The job graph, the scheduler, the selection rule and the report, without any model."""
 import json
 import math
+import os
 import sys
 import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 
 import run
-from twinpath import analysis, config as settings
+from twinpath import analysis, check, config as settings, evaluate
 from twinpath.judge import compare
 from twinpath.paper import TABLE2, TASKS, row
-from twinpath.choose import choose
+from twinpath.choose import choose, choose_final
 
 
 class GraphTest(unittest.TestCase):
+    def test_repeats_get_separate_output_folders_and_fixed_evaluation(self):
+        with patch.dict(os.environ, TWINPATH_TRAIN_SEED="0"):
+            first = settings.load("7b1b")
+        with patch.dict(os.environ, TWINPATH_TRAIN_SEED="1"):
+            second = settings.load("7b1b")
+        self.assertEqual((first.seed, second.seed), (0, 0))
+        self.assertEqual((first.train_seed, second.train_seed), (0, 1))
+        self.assertEqual((first.out.name, second.out.name), ("7b1b", "7b1b-seed1"))
+        self.assertEqual(second.run_name, second.out.name)
+
+    def test_bounded_candidate_uses_the_pair_learning_rate(self):
+        for pair, lr in (("14b8b", 1e-6), ("7b1b", 3e-6)):
+            cfg = settings.load(pair)
+            candidate = cfg.twinpath.grid.tp_bounded
+            self.assertEqual((candidate.lr, candidate.max_shift, candidate.alpha), (lr, 1.5, 1.))
+            self.assertIn("tp_bounded", next(j for j in run.graph(cfg) if j.name == "eval_tp_bounded").needs)
+
+    def test_data_marker_needs_all_split_files(self):
+        with tempfile.TemporaryDirectory() as root:
+            cfg = settings.load("smoke")
+            cfg.out = Path(root)
+            scheduler = run.Scheduler(cfg, run.graph(cfg), [])
+            settings.write_json(scheduler.marker("data"), {})
+            self.assertFalse(scheduler.is_done("data"))
+            for split in ("train", "dev", "test", "cal"):
+                settings.write_jsonl(cfg.out/"data"/f"{split}.jsonl", [{"id": split}])
+            self.assertTrue(scheduler.is_done("data"))
+
+    def test_models_of_both_pairs_are_pinned_to_the_measured_revisions(self):
+        for pair in ("7b1b", "14b8b", "light"):
+            cfg = settings.load(pair)
+            for name in (cfg.teacher, cfg.student_base, cfg.student_sft):
+                self.assertRegex(settings.REVISIONS[name], r"^[0-9a-f]{40}$")
+        self.assertEqual(settings.local("runs/7b1b/models/tp_main"), "runs/7b1b/models/tp_main")
+
     def test_every_pair_has_a_complete_graph(self):
         for pair in ("smoke", *settings.pairs()):
             cfg = settings.load(pair)
@@ -24,13 +61,74 @@ class GraphTest(unittest.TestCase):
             self.assertEqual(len(names), len(set(names)))
             if pair == "smoke":
                 self.assertEqual({n for n in names if n.startswith("eval_")}, {"eval_teacher", "eval_base", "eval_sft",
-                                 "eval_teacher_dpo", "eval_dpo", "eval_ctpd_origin", "eval_tp_main"})
+                                 "eval_teacher_dpo", "eval_dpo", "eval_ctpd_origin", "eval_ctpd_nll",
+                                 "eval_tp_main", "eval_tp_span", "eval_tp_full", "eval_tp_kd"})
                 continue
             for model in ("ctpd_origin", "ctpd_random", "ctpd_average", "ctpd_student_est", "ctpd_teacher_student",
                           "ctpd_student_ref", "tisdpo", "dpo", "dpo_nll", "tp_main", "tp_joint"):
                 self.assertIn(f"eval_{model}", names)
             self.assertIn("tp_main_r1" if cfg.twinpath.rounds > 1 else "tp_main", names)
             self.assertNotIn("check", [j.name for j in run.graph(cfg, skip_check=True)])
+
+    def test_span_candidate_reuses_three_scores_and_final_choice_precedes_test(self):
+        for pair in ("smoke", *settings.pairs()):
+            jobs = {j.name: j for j in run.graph(settings.load(pair))}
+            self.assertEqual({x.split(".")[0] for x in jobs["tp_span"].needs},
+                             {"score_student_sft", "score_teacher_sft", "score_teacher_pos"})
+            self.assertIn("select_final", jobs["judge_test"].needs)
+            self.assertEqual({x.split(".")[0] for x in jobs["tp_full"].needs},
+                             {"score_student_main", "score_teacher_sft", "score_teacher_pos"})
+            self.assertEqual(jobs["score_student_main.0"].needs, ["tp_main"])
+            for name in ("ctpd_origin", "ctpd_nll", "tp_span", "tp_main", "tp_full"):
+                self.assertIn(name, jobs["judge_finalists"].needs)
+                self.assertIn("select_final", jobs[f"eval_{name}"].needs)
+
+    def test_control_has_its_own_rollouts_and_all_rounds(self):
+        for pair in ("light", "smoke", *settings.pairs()):
+            cfg = settings.load(pair)
+            jobs = {j.name: j for j in run.graph(cfg, dev_only=True)}
+            self.assertEqual(set(jobs["judge_dev"].needs), {"tp_twin", "tp_twin_stop"})
+            self.assertEqual(jobs["read_k1.0"].needs, ["sample_r1"])
+            self.assertEqual(jobs["sample_k2"].needs, ["tp_kd_r1"])
+            self.assertIn("tp_kd", jobs["judge_finalists"].needs)
+            self.assertIn("tp_kd", jobs["cleanup"].needs)
+            for name in settings.CONTROLS:
+                self.assertTrue({name, name+"_lr2"} <= set(jobs["judge_finalists"].needs))
+            for k in range(1, cfg.twinpath.rounds+1):
+                name = "tp_kd" if k == cfg.twinpath.rounds else f"tp_kd_r{k}"
+                self.assertTrue({f"read_k{k}.0", f"read_b{k}.0"} <= set(jobs[name].needs))
+                self.assertNotIn("teacher_pos", jobs[f"read_b{k}.0"].needs)
+            full = {j.name: j for j in run.graph(cfg)}
+            if pair == "light":
+                self.assertFalse({"dpo_neg", "score_student_pos.0", "score_student_neg.0"} & full.keys())
+                self.assertIn("--origin-only", full["weights"].command)
+            self.assertIn("tp_kd", full["judge_test"].command[-1].split(","))
+            self.assertIn("select_final", full["eval_tp_kd"].needs)
+
+    def test_light_check_requires_only_the_configured_tasks(self):
+        with tempfile.TemporaryDirectory() as root:
+            cfg = settings.load("light")
+            cfg.out = Path(root)
+            for name in check.ROLES:
+                for task in cfg.eval.tasks:
+                    settings.write_json(cfg.out/f"eval/{name}/{task}.json", {"value": .1, "stderr": .01})
+            with patch.object(check, "load", return_value=cfg):
+                check.main(["--pair", "light"])
+            self.assertNotIn("average", evaluate.summary(cfg, "teacher"))
+            self.assertFalse(settings.read_json(cfg.out/"results/model_check.json")["gating"])
+
+    def test_extra_tasks_never_enter_paper_comparison(self):
+        with tempfile.TemporaryDirectory() as root:
+            cfg = settings.load("smoke")
+            cfg.out = Path(root)
+            for name in check.ROLES:
+                for task in [*cfg.eval.tasks, *cfg.eval.extra]:
+                    settings.write_json(cfg.out/f"eval/{name}/{task}.json", {"value": .9, "stderr": .01})
+            with patch.object(check, "load", return_value=cfg):
+                check.main(["--pair", "smoke"])
+            result = settings.read_json(cfg.out/"results/model_check.json")
+            self.assertNotIn("ifeval", result["teacher"]["paper"])
+            self.assertEqual(result["teacher"]["ours"]["average"], 90.)
 
     def test_the_check_gates_all_training(self):
         jobs = {j.name: j for j in run.graph(settings.load("14b8b"))}
@@ -45,8 +143,15 @@ class GraphTest(unittest.TestCase):
             if name not in ("data", "eval_teacher", "eval_base", "eval_sft", "check"):
                 self.assertIn("check", needs(name, set()), name)
 
+    def test_development_run_excludes_test_evaluation_and_keeps_all_dependencies(self):
+        for pair in ("smoke", *settings.pairs()):
+            jobs = {j.name: j for j in run.graph(settings.load(pair), dev_only=True)}
+            self.assertTrue({"select_final", "cleanup", "tp_main", "tp_span", "tp_full", "ctpd_nll"} <= jobs.keys())
+            self.assertFalse({"check", "judge_test", "analysis", "tp_joint", "ctpd_random"} & jobs.keys())
+            self.assertFalse(any(n.startswith("eval_") for n in jobs))
+            self.assertTrue(all(set(j.needs) <= jobs.keys() for j in jobs.values()))
 
-@unittest.skipIf(sys.platform == "win32", "the server runs Linux")
+
 class SchedulerTest(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -121,6 +226,47 @@ class SelectionTest(unittest.TestCase):
         best, passed, _ = choose(list(rows_), rows_, self.reference, self.rule)
         self.assertEqual((best, passed), ("short", False))
 
+    def test_final_selection_uses_matched_controls_and_can_abstain(self):
+        dev = {key: judged(400, 0., 100, seed=s) for s, key in enumerate(
+            ("sft", "dpo_nll", "ctpd_origin", "ctpd_nll"))}
+        dev["tp_span"] = judged(400, .5, 100, seed=9)
+        dev["tp_main"] = judged(400, 2., 500, seed=10)
+        result = choose_final(dev, self.rule)
+        self.assertEqual(result["chosen"], "tp_span")
+        self.assertIn("ctpd_nll", result["table"]["tp_span"]["vs"])
+        dev["tp_span"] = judged(400, 1., 3, seed=11)
+        self.assertIsNone(choose_final(dev, self.rule)["chosen"])
+        with self.assertRaises(ValueError):
+            compare([{"id": "a"}], [{"id": "b"}])
+
+    def test_completion_first_and_few_token_guard(self):
+        short = judged(400, 3., 100, seed=3)
+        for x in short[:40]:
+            x["tokens"] = 3
+        rule = settings.load("light").selection
+        _, ok, table = choose(["short"], {"short": short}, self.reference, rule)
+        self.assertFalse(ok)
+        self.assertAlmostEqual(table["short"]["short increase"], .1)
+        unfinished = [r | {"reward": 10., "ended": False} for r in self.reference]
+        self.assertEqual(compare(unfinished, self.reference)["win completion first"], 0.)
+
+    def test_dev_tunes_each_control_and_test_resolves_the_winner(self):
+        with tempfile.TemporaryDirectory() as root:
+            cfg = settings.load("light")
+            cfg.out = Path(root)
+            trials = {n: settings.control_trials(cfg, n) for n in settings.CONTROLS}
+            scores = {"sft": self.reference, "tp_main": judged(400, 1., 100, seed=7)}
+            for name in trials:
+                scores[name] = judged(400, -.5, 100, seed=2)
+                scores[name+"_lr2"] = judged(400, .6, 100, seed=3)
+            result = choose_final(scores, cfg.selection, trials)
+            settings.write_json(cfg.out/"select_final.json", result)
+            for name in trials:
+                self.assertEqual(settings.selected_model(cfg, name), name+"_lr2")
+                self.assertEqual(result["controls"][name]["lr"], 5e-6)
+                self.assertEqual(result["table"]["tp_main"]["vs"][name], compare(scores["tp_main"], scores[name+"_lr2"]))
+            self.assertEqual(settings.selected_model(cfg, "tp_main"), "tp_main")
+
     def test_equal_length_win_removes_the_effect_of_length(self):
         rng = np.random.default_rng(5)
         a, b = [], []
@@ -135,6 +281,20 @@ class SelectionTest(unittest.TestCase):
 
 
 class ReportTest(unittest.TestCase):
+    def test_label_agreement_pairs_by_id_and_counts_ties_as_half(self):
+        with tempfile.TemporaryDirectory() as root:
+            cfg = settings.load("7b1b")
+            cfg.out = Path(root)
+            folder = cfg.out/"judge/labels"
+            settings.write_json(folder/"sft.json", {"a": 2., "b": -3.})
+            settings.write_json(folder/"ctpd_origin.json", {"a": 1., "b": -2.})
+            settings.write_json(folder/"tp_span.json", {"b": -3., "a": 3.})
+            result = analysis.label_agreement(cfg)
+            self.assertEqual(result[1][1:4], [2, "75.00", "+25.00"])
+            settings.write_json(folder/"tp_span.json", {"a": 3., "c": 1.})
+            with self.assertRaises(ValueError):
+                analysis.label_agreement(cfg)
+
     def test_report_from_partial_results(self):
         with tempfile.TemporaryDirectory() as root:
             root = Path(root)
@@ -152,7 +312,7 @@ class ReportTest(unittest.TestCase):
                         (cfg.out/"eval"/name/f"{task}.docs.json").write_text(json.dumps(docs))
                         value = np.mean(list(docs.values()))
                         (cfg.out/"eval"/name/f"{task}.json").write_text(json.dumps({"value": value, "stderr": .03}))
-                for name in ("sft", "tp_main"):
+                for name in ("sft", "tp_main", "ctpd_origin"):
                     settings.write_json(cfg.out/"judge"/f"test.{name}.json", judged(50, values[name], 80, seed=len(name)))
                 analysis.main(["--pair", "14b8b"])
             finally:
@@ -162,6 +322,8 @@ class ReportTest(unittest.TestCase):
             paper = row(TABLE2["Random"])["average"]
             self.assertIn(f"{paper:.2f}", report)
             self.assertIn("TwinPath − SFT", report)
+            self.assertIn("Direct preference comparisons", report)
+            self.assertTrue((folder/"head_to_head.csv").exists())
             self.assertIn("| DPO | – |", report)   # a model without results
             for name in ("table1", "table2", "table3", "twinpath", "differences", "preference"):
                 self.assertTrue((folder/f"{name}.csv").exists(), name)

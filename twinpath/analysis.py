@@ -7,6 +7,8 @@
   twinpath.csv        TwinPath ablation, with the development judgments used for the choice
   differences.csv     paired differences between methods on the same benchmark questions, with 95% intervals
   preference.csv      reward model wins against the SFT student and answer lengths on held-out prompts
+  head_to_head.csv    paired reward comparisons of the TwinPath candidates against each control
+  label_agreement.csv agreement with held-out preference labels using each student's log odds relative to SFT
 
 A missing result leaves a dash, so the script also works while jobs are still running.
 """
@@ -16,16 +18,18 @@ import math
 
 import numpy as np
 
-from .config import ROOT, load, read_json
+from .config import CONTROLS, ROOT, TWINPATH_ABLATIONS, TWINPATH_CANDIDATES, load, read_json
 from .evaluate import summary
 from .judge import compare, lengths
 from .paper import NAMES, TABLE1, TABLE2, TABLE3, TASKS, row
 
 LABELS = {"teacher": "Teacher (SFT)", "teacher_dpo": "Teacher after DPO", "base": "Student", "sft": "SFT",
           "dpo": "DPO", "dpo_nll": "DPO + chosen likelihood", "tisdpo": "TIS-DPO", "ctpd_origin": "CTPD",
+          "tp_span": "TwinPath (spans)", "tp_full": "TwinPath (dense, then spans)", "ctpd_nll": "CTPD + chosen likelihood",
           "ctpd_average": "CTPD, Average", "ctpd_random": "CTPD, Random", "ctpd_student_est": "CTPD, Student est.",
           "ctpd_teacher_student": "CTPD, Teacher-student est.", "ctpd_student_ref": "CTPD, student reference",
-          "tp_main": "TwinPath", "tp_joint": "TwinPath, joint normalization", "tp_pair": "TwinPath + pair loss",
+          "tp_main": "TwinPath", "tp_kd": "Distillation without the preference shift",
+          "tp_nll": "Likelihood of the teacher's answers", "tp_joint": "TwinPath, joint normalization", "tp_pair": "TwinPath + pair loss",
           "tp_offpolicy": "TwinPath on the chosen answers"}
 COLUMNS = [*TASKS, "average", "ifeval"]
 
@@ -71,12 +75,14 @@ def difference(cfg, a, b):
     six-task mean, whose interval treats the tasks as independent. One training seed: the interval covers the choice
     of questions, not the variation between training runs."""
     out, total, variance = {}, 0.0, 0.0
-    for task in [*TASKS, "ifeval"]:
+    for task in [*cfg.eval.tasks, *cfg.eval.extra]:
         try:
             x, y = documents(cfg, a, task), documents(cfg, b, task)
         except FileNotFoundError:
             continue
-        keys = sorted(x.keys() & y.keys())
+        if not x or x.keys() != y.keys():
+            raise ValueError(f"Different or empty benchmark items for {task}, {a} vs {b}")
+        keys = sorted(x)
         d = 100*(np.array([x[k] for k in keys])-np.array([y[k] for k in keys]))
         error = d.std(ddof=1)/math.sqrt(len(d)) if len(d) > 1 else float("nan")
         out[task] = (d.mean(), d.mean()-1.96*error, d.mean()+1.96*error)
@@ -92,10 +98,12 @@ def difference(cfg, a, b):
 def contrasts(cfg):
     grid = list(vars(cfg.twinpath.grid))
     chosen = read_json(cfg.out/"select.json")["chosen"] if (cfg.out/"select.json").exists() else grid[0]
-    pairs = [("tp_main", m) for m in ("sft", "dpo", "dpo_nll", "tisdpo", "ctpd_origin")]
+    pairs = [(candidate, m) for candidate in TWINPATH_CANDIDATES
+             for m in ("sft", "dpo", "dpo_nll", "tisdpo", "ctpd_origin", "ctpd_nll")]
+    pairs += [("tp_span", "tp_main"), ("tp_full", "tp_main"), ("tp_main", "tp_kd"), ("teacher_dpo", "teacher")]
     pairs += [("ctpd_origin", m) for m in ("sft", "tisdpo")]
     pairs += [(f"ctpd_{v}", "ctpd_origin") for v in ("average", "random", "student_est", "teacher_student", "student_ref")]
-    pairs += [("tp_joint", chosen), ("tp_offpolicy", chosen), ("tp_pair", chosen), ("tp_main", chosen)]
+    pairs += [(m, chosen) for m in (*TWINPATH_ABLATIONS, "tp_main")]
     return pairs, chosen
 
 
@@ -114,7 +122,38 @@ def accuracy(cfg):
     return out
 
 
-def figures(cfg, folder, table2, gains, preference, paths):
+def label_agreement(cfg):
+    """Credit a model when training increased chosen vs rejected log odds on a held-out pair."""
+    folder = cfg.out/"judge"/"labels"
+    if not (folder/"sft.json").exists():
+        return []
+    base = read_json(folder/"sft.json")
+    hits = {}
+    for f in sorted(folder.glob("*.json")):
+        if f.stem == "sft":
+            continue
+        odds = read_json(f)
+        if not base or odds.keys() != base.keys():
+            raise ValueError(f"Mismatched labeled test pairs for {f.stem}")
+        delta = np.array([odds[i]-base[i] for i in base])
+        hits[f.stem] = (delta > 0).astype(float)+.5*(delta == 0)
+    rows = []
+    for name, values in hits.items():
+        line = [LABELS.get(name, name), len(values), f"{100*values.mean():.2f}"]
+        for other in ("ctpd_origin", "tp_kd"):
+            diff = interval = "–"
+            if other in hits and name != other:
+                d = 100*(values-hits[other])
+                diff = f"{d.mean():+.2f}"
+                if len(d) > 1:
+                    half = 1.96*d.std(ddof=1)/math.sqrt(len(d))
+                    interval = f"[{d.mean()-half:+.2f}, {d.mean()+half:+.2f}]"
+            line.extend([diff, interval])
+        rows.append(line)
+    return rows
+
+
+def figures(cfg, folder, table2, gains, preference, paths, candidate):
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
@@ -173,8 +212,8 @@ def figures(cfg, folder, table2, gains, preference, paths):
         ax.grid(axis="x", color=line, linewidth=1)
         ax.set_axisbelow(True)
         ax.tick_params(length=0)
-        ax.set_xlabel("points, TwinPath minus SFT on the same questions, 95% interval")
-        ax.set_title("What TwinPath adds to the SFT student", loc="left", fontsize=11)
+        ax.set_xlabel("percentage points on the same questions, 95% interval")
+        ax.set_title(f"{LABELS[candidate]} minus CTPD", loc="left", fontsize=11)
         finish(fig, "gains")
 
     if preference:
@@ -222,7 +261,7 @@ def main(argv=None):
     parser.add_argument("--pair", required=True)
     args = parser.parse_args(argv)
     cfg = load(args.pair)
-    folder = ROOT/"results"/cfg.pair
+    folder = ROOT/"results"/cfg.run_name
     folder.mkdir(parents=True, exist_ok=True)
     grid = vars(cfg.twinpath.grid)
     paper = {k: row(v) for k, v in TABLE1[cfg.paper].items()}
@@ -231,18 +270,49 @@ def main(argv=None):
     header = ["Method", *(NAMES[c] for c in COLUMNS)]
     sections = [f"# Results: {cfg.title}",
                 "Percentages. The CTPD paper used other teacher and SFT checkpoints, so compare rows within this "
-                "repository first. One seed for every run. The intervals cover the choice of benchmark questions, not "
-                "the variation between training runs."]
+                f"repository first. Training seed {cfg.train_seed}. The intervals reflect variation across questions "
+                "within this run. Repeated training runs are needed to measure variation across seeds."]
 
     def table(name, title, entries, text):
         rows = scores(entries)
         write_csv(folder/f"{name}.csv", header, rows)
         sections.extend([f"## {title}", text, markdown(header, rows)])
 
-    main_rows = ["teacher", "teacher_dpo", "base", "sft", "dpo", "dpo_nll", "tisdpo", "ctpd_origin", "tp_main"]
+    final_path = cfg.out/"select_final.json"
+    best = None
+    if set(cfg.eval.tasks) != set(TASKS):
+        sections.append("Partial benchmark run. The six-task average is unavailable for this run.")
+    if final_path.exists():
+        final = read_json(final_path)
+        best = final["chosen"]
+        rates = []
+        for name, entry in final.get("controls", {}).items():
+            for trial, line in entry["table"].items():
+                rates.append([LABELS[name], f"{entry['rates'][trial]:g}", f"{100*line['score']:.2f}",
+                              line["passes"], entry["chosen"] == trial])
+        if rates:
+            columns = ["Control", "Learning rate", "Worst dev win vs SFT (%)", "Passed checks", "Selected"]
+            write_csv(folder/"controls.csv", columns, rates)
+            sections.extend(["## Control selection on development prompts", markdown(columns, rates)])
+        for key, stats in final.get("diagnostics", {}).items():
+            sections.append(f"Development, {key} — raw win {100*stats['win']:.2f}%, equal length "
+                            f"{100*stats['win at equal length']:.2f}%, completion first "
+                            f"{100*stats['win completion first']:.2f}%.")
+        if best:
+            score = final["table"][best]["score"]
+            sections.append(f"Development selected **{LABELS[best]}**. Its lowest development win rate "
+                            f"across the selection metrics and controls was {100*score:.2f}%.")
+            if score <= .5:
+                sections.append("The selected candidate did not beat every control on development prompts.")
+        else:
+            sections.append("Every candidate failed at least one development check. "
+                            "All test rows below are diagnostic.")
+    main_rows = ["teacher", "teacher_dpo", "base", "sft", "dpo", "dpo_nll", "tisdpo", "ctpd_origin",
+                 "ctpd_nll", *TWINPATH_CANDIDATES, "tp_kd"]
     table("table1", "Main comparison (Table 1 of the CTPD paper)",
           [(LABELS[n], ours[n], paper.get(theirs.get(n))) for n in main_rows],
-          "DPO + chosen likelihood has no teacher: it shows how much of a gain needs one.")
+          "TwinPath denotes the dense model. TwinPath (spans) uses labeled pairs. The two controls with chosen "
+          "likelihood use the same supervised term as the span model.")
 
     variants = {"Origin": "ctpd_origin", "Random": "ctpd_random", "Average": "ctpd_average",
                 "Student est.": "ctpd_student_est", "Teacher-student est.": "ctpd_teacher_student"}
@@ -252,13 +322,22 @@ def main(argv=None):
     third = [("Teacher reference (origin)", ours["ctpd_origin"]), ("Student reference", ours["ctpd_student_ref"])]
     table("table3", "Reference model (Table 3 of the CTPD paper)",
           [(label, values, row(TABLE3[label]) if cfg.paper == "14b8b" else None) for label, values in third],
-          "Same weights, with the SFT student instead of the SFT teacher as the reference.")
+          "The student-reference row uses the same span weights and the first learning rate. "
+          "The origin row uses the development-selected rate shown in the control table.")
 
     selection = read_json(cfg.out/"select.json") if (cfg.out/"select.json").exists() else None
-    names = [*grid, "tp_joint", "tp_offpolicy", "tp_pair", "tp_main"]
-    labels = {g: f"α = {v.alpha:g}, KD = {v.kd:g}" for g, v in grid.items()}
-    if selection:
+    names = [*grid, *TWINPATH_ABLATIONS, "tp_main", "tp_kd"]
+    labels = {g: f"α = {v.alpha:g}, KD = {v.kd:g}, lr = {getattr(v, 'lr', cfg.twinpath.lr):g}"
+              + (f", cap = {v.max_shift:g}" if hasattr(v, "max_shift") else "")
+              + (f", SFT stop weight = {v.stop_anchor:g}" if hasattr(v, "stop_anchor") else "")
+              + (", reverse KL" if getattr(v, "divergence", "") == "reverse" else "")
+              + {"student": "", "teacher": ", teacher's path", "twin": ", both paths"}[getattr(v, "paths", "student")]
+              for g, v in grid.items()}
+    if selection and selection["chosen"] in labels:
         labels[selection["chosen"]] += " (chosen on dev)"
+        if selection.get("passed guardrails") is False:
+            sections.append("No two-path pilot passed every check. The runner continued with the highest scoring "
+                            "pilot for diagnosis. The final candidates receive fresh development checks.")
     dev = selection["table"] if selection else {}
     rows = [[labels.get(n, LABELS[n] if n in LABELS else n), *(cell(ours[n], c) for c in COLUMNS),
              f"{100*dev[n]['win at equal length']:.1f}" if n in dev else "–",
@@ -266,18 +345,19 @@ def main(argv=None):
     twin_header = [*header, "Dev win at equal length", "Dev length / SFT"]
     write_csv(folder/"twinpath.csv", twin_header, rows)
     sections.extend(["## TwinPath ablation",
-                     "The first four rows train on the same answers sampled from the SFT student, a quarter of the "
-                     "prompts. The choice uses the reward model on development prompts, never these benchmarks. Joint "
-                     "normalization, chosen answers and the pair loss then change one thing each. The last row runs "
-                     "the chosen setting on all prompts in on-policy rounds.", markdown(twin_header, rows)])
+                     "Only two-path pilots enter dense selection. The last two rows compare teachers after and before "
+                     "DPO across the same rounds. The teacher supplies both paths' targets and generates its own "
+                     "answers. This comparison measures the combined effect of changing the teacher.",
+                     markdown(twin_header, rows)])
 
     pairs, chosen = contrasts(cfg)
     lines, gains = [], {}
+    plotted = best or "tp_main"
     for a, b in pairs:
         found = difference(cfg, a, b)
         if not found:
             continue
-        if (a, b) == ("tp_main", "sft"):
+        if (a, b) == (plotted, "ctpd_origin"):
             gains = found
         name = lambda n: labels.get(n, LABELS.get(n, n))
         lines.append([f"{name(a)} − {name(b)}",
@@ -292,11 +372,12 @@ def main(argv=None):
     files = {p.name.split(".")[1]: p for p in (cfg.out/"judge").glob("test.*.json") if not p.name.endswith("answers.json")}
     if "sft" in files:
         reference = read_json(files["sft"])
-        for name in ["sft", "dpo", "dpo_nll", "tisdpo", "ctpd_origin", "tp_main"]:
+        for name in ["teacher", "teacher_dpo", "sft", "dpo", "dpo_nll", "tisdpo", "ctpd_origin", "ctpd_nll",
+                     *TWINPATH_CANDIDATES, "tp_kd"]:
             if name in files:
                 judged = read_json(files[name])
                 preference[name] = lengths(judged) | (compare(judged, reference) if name != "sft" else {})
-    pref_rows = [[LABELS[n], f"{100*s['win']:.1f} ± {100*s['se']:.1f}" if "win" in s else "–",
+    pref_rows = [[LABELS[n], f"{100*s['win']:.1f} ± {100*s['se']:.1f}" if s.get("se") is not None else "–",
                   f"{100*s['win at equal length']:.1f}" if "win" in s else "–", f"{s['median tokens']:.0f}",
                   f"{100*s['ended']:.1f}", f"{100*s['at most 5 tokens']:.1f}"] for n, s in preference.items()]
     pref_header = ["Method", "Win vs SFT", "Win at equal length", "Median tokens", "Answers ended", "At most 5 tokens"]
@@ -304,6 +385,39 @@ def main(argv=None):
     sections.extend(["## Preference on held-out prompts",
                      f"{cfg.judge.model}, which takes no part in training. Ties count half. One answer per prompt at "
                      f"temperature {cfg.judge.temperature:g}.", markdown(pref_header, pref_rows)])
+
+    direct = []
+    comparisons = [(candidate, opponent) for candidate in TWINPATH_CANDIDATES for opponent in CONTROLS]
+    comparisons += [("tp_main", "tp_kd"), ("teacher_dpo", "teacher"), ("tp_full", "tp_main")]
+    for candidate, opponent in comparisons:
+        if candidate not in files or opponent not in files:
+            continue
+        stats = compare(read_json(files[candidate]), read_json(files[opponent]))
+        half = 1.96*stats["se"] if stats["se"] is not None else None
+        interval = ("–" if half is None else
+                    f"[{100*max(0, stats['win']-half):.2f}, {100*min(1, stats['win']+half):.2f}]")
+        direct.append([LABELS[candidate], LABELS[opponent], stats["prompts"], f"{100*stats['win']:.2f}",
+                       interval, f"{100*stats['win at equal length']:.2f}", f"{100*stats['win completion first']:.2f}"])
+    direct_header = ["Candidate", "Opponent", "Prompts", "Win (%)", "Approx. 95% interval", "Equal length (%)",
+                     "Completion first (%)"]
+    write_csv(folder/"head_to_head.csv", direct_header, direct)
+    if direct:
+        sections.extend(["## Direct preference comparisons",
+                         "Both answers are scored on each test prompt. Intervals use prompt variation in raw wins. "
+                         "Completion first awards the win to a finished answer over a capped one. "
+                         "The same reward model scored the development and test splits.",
+                         markdown(direct_header, direct)])
+
+    agreement = label_agreement(cfg)
+    label_header = ["Method", "Pairs", "Agreement (%)", "Difference vs CTPD (pp)", "95% interval vs CTPD (pp)",
+                    "Difference vs KD (pp)", "95% interval vs KD (pp)"]
+    write_csv(folder/"label_agreement.csv", label_header, agreement)
+    if agreement:
+        sections.extend(["## Agreement with held-out preferences",
+                         "On complete, untied test pairs, a hit means training raised the log odds of the chosen "
+                         "answer over the rejected one relative to the SFT student. Ties count half. This measure "
+                         "uses the dataset labels. Intervals use paired differences across prompts.",
+                         markdown(label_header, agreement)])
 
     diagnostics = []
     for key, (value, n) in accuracy(cfg).items():
@@ -319,15 +433,19 @@ def main(argv=None):
                             f"mean {r['SFT mass covered']['mean']:.4f}, 1st percentile {r['SFT mass covered']['p1']:.3f}"])
     for f in sorted((cfg.out/"logs").glob("*.summary.json")):
         s = read_json(f)
-        extra = f", learned {100*s['unseen']['absorbed']:.1f}% of the target on unseen prompts" if s.get("unseen") else ""
-        diagnostics.append([f"Training {s['job']}", f"{s['updates']} updates, {s['seconds']/3600:.2f} h, "
+        absorbed = (s.get("unseen") or {}).get("absorbed")
+        extra = f", learned {100*absorbed:.1f}% of the target on unseen prompts" if absorbed is not None else ""
+        if "span" in s:
+            diagnostics.append(["Span weights different from one", f"{100*s['span']['changed token fraction']:.1f}%"])
+        tokens = f"{s['training tokens']:,} response tokens, " if "training tokens" in s else ""
+        diagnostics.append([f"Training {s['job']}", f"{s['updates']} updates, {tokens}{s['seconds']/3600:.2f} h, "
                             f"peak {s['peak_gb'] or 0:.0f} GB{extra}"])
     write_csv(folder/"diagnostics.csv", ["Quantity", "Value"], diagnostics)
     sections.extend(["## Diagnostics", markdown(["Quantity", "Value"], diagnostics)])
 
     paths = read_json(cfg.out/"logs/path_scores.json") if (cfg.out/"logs/path_scores.json").exists() else None
-    drawn = figures(cfg, folder, second, gains, preference, paths)
-    captions = {"table2": "Table 2 against the paper", "gains": "TwinPath minus SFT per benchmark",
+    drawn = figures(cfg, folder, second, gains, preference, paths, plotted)
+    captions = {"table2": "Table 2 against the paper", "gains": f"{LABELS[plotted]} minus CTPD per benchmark",
                 "lengths": "Answer lengths on held-out prompts",
                 "path_scores": "Path scores and length on answers sampled from the SFT student"}
     sections.extend([f"![{captions[name]}]({name}.png)" for name in drawn])

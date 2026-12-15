@@ -14,6 +14,7 @@ import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
 from transformers import AutoModelForCausalLM
 
+from .config import local
 from .text import padded
 
 torch.backends.cuda.matmul.allow_tf32 = True
@@ -38,7 +39,7 @@ def autocast(dev):
 def frozen(name, dev, adapter=None):
     """A model for inference: BF16 weights, but the residual stream in FP32, as in mixed-precision training."""
     dtype = torch.bfloat16 if dev.type == "cuda" else torch.float32
-    model = AutoModelForCausalLM.from_pretrained(name, dtype=dtype).to(dev)
+    model = AutoModelForCausalLM.from_pretrained(local(name), dtype=dtype).to(dev)
     model.get_input_embeddings().float()
     model.get_output_embeddings().float()   # the same module in models with tied embeddings
     if adapter:
@@ -56,7 +57,7 @@ def trainable(name, dev, *, rank=0, checkpointing=False):
         model = get_peft_model(model, LoraConfig(r=rank, lora_alpha=rank, lora_dropout=0.0, target_modules=targets,
                                                  task_type="CAUSAL_LM"))
     else:
-        model = AutoModelForCausalLM.from_pretrained(name, dtype=torch.float32).to(dev)
+        model = AutoModelForCausalLM.from_pretrained(local(name), dtype=torch.float32).to(dev)
     for module in model.modules():
         if isinstance(module, torch.nn.Dropout):
             module.p = 0.0
@@ -208,5 +209,7 @@ def save(model, tok, target, *, dtype=torch.bfloat16, record=None):
 
 @contextlib.contextmanager
 def adapter_off(model):
+    """The model without its adapter. PEFT marks the adapter as trainable when it is switched on again."""
     with model.disable_adapter():
         yield model
+    model.requires_grad_(False)

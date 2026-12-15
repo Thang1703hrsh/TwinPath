@@ -2,9 +2,12 @@
   "title": "Qwen2.5-14B → Llama-3.1-8B",
   "teacher": "Qwen/Qwen2.5-14B-Instruct",
   "student_base": "unsloth/Meta-Llama-3.1-8B",
-  "student_sft": "allenai/Llama-3.1-Tulu-3-8B-SFT",
+  "student_sft": "xsample/Llama-3.1-MIG-Tulu-3-8B-SFT",
   "paper": "14b8b",
   "teacher_dpo": {"checkpointing": true},
   "student_pref": {"optimizer": "adamw8bit", "checkpointing": true, "tokens": 12288},
-  "twinpath": {"optimizer": "adamw8bit", "checkpointing": true, "tokens": 12288, "chunk": 1024}
+  "twinpath": {
+    "optimizer": "adamw8bit", "checkpointing": true, "tokens": 12288, "chunk": 1024,
+    "grid": {"tp_bounded": {"lr": 1e-6}}
+  }
 }

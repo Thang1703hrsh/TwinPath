@@ -11,31 +11,25 @@ import math
 import numpy as np
 import torch
 
-from .config import load, read_json, read_jsonl, write_json
+from .config import load, local, read_json, read_jsonl, selected_model, write_json
+from .evaluate import source
 from .generate import generate
 from .lm import device, free
 from .text import TEMPLATE_DATE, packs, padded, prompt_ids, stop_ids, tokenizer
-
-
-def model_source(cfg, name):
-    """The model folder and the name whose tokenizer and stop tokens it uses."""
-    if name == "teacher":
-        return cfg.teacher, cfg.teacher
-    if name == "sft":
-        return cfg.student_sft, cfg.student_sft
-    return str(cfg.out/"models"/name), cfg.student_sft
 
 
 def answers(cfg, split, name):
     target = cfg.out/"judge"/f"{split}.{name}.answers.json"
     if target.exists():
         return read_json(target)
-    model, origin = model_source(cfg, name)
+    model, adapter = source(cfg, selected_model(cfg, name) if split == "test" else name)
+    origin = cfg.teacher if name.startswith("teacher") else cfg.student_sft   # whose tokenizer and stop tokens it uses
     tok = tokenizer(origin)
     rows = read_jsonl(cfg.out/"data"/f"{split}.jsonl")
     j = cfg.judge
     found = generate(model, [prompt_ids(tok, r["prompt"]) for r in rows], draws=1, horizon=j.horizon,
-                     temperature=j.temperature, seed=cfg.seed, stops=stop_ids(origin), eos=tok.eos_token_id)
+                     temperature=j.temperature, seed=cfg.seed, stops=stop_ids(origin), eos=tok.eos_token_id,
+                     adapter=adapter, rank=cfg.teacher_dpo.rank)
     out = []
     for r, (a,) in zip(rows, found, strict=True):
         body = a["ids"][:-1] if a["ended"] else a["ids"]
@@ -50,8 +44,8 @@ def answers(cfg, split, name):
 def rewards(name, pairs, budget):
     """One scalar per (prompt, answer), read at the last token of the conversation."""
     from transformers import AutoModelForSequenceClassification, AutoTokenizer
-    tok = AutoTokenizer.from_pretrained(name)
-    model = AutoModelForSequenceClassification.from_pretrained(name, dtype=torch.bfloat16).to(device()).eval()
+    tok = AutoTokenizer.from_pretrained(local(name))
+    model = AutoModelForSequenceClassification.from_pretrained(local(name), dtype=torch.bfloat16).to(device()).eval()
     if model.score.out_features != 1:
         raise ValueError("The judge must give one score")
     ids = [tok.apply_chat_template([{"role": "user", "content": p}, {"role": "assistant", "content": a}], tokenize=True,
@@ -73,20 +67,32 @@ def compare(a, b):
 
     The second number comes from a logistic fit of the win on a bounded length difference, read at difference zero, as
     in length-controlled AlpacaEval. Lengths are in characters, so models with different tokenizers compare fairly."""
+    if not a or len(a) != len(b):
+        raise ValueError("A paired comparison needs two equal nonempty prompt sets")
+    if any("id" in r for group in (a, b) for r in group):
+        ids = [r.get("id") for r in a]
+        if None in ids or len(set(ids)) != len(ids) or ids != [r.get("id") for r in b]:
+            raise ValueError("Judgments must have identical, unique prompt IDs in the same order")
+    if not all(math.isfinite(r["reward"]) for group in (a, b) for r in group):
+        raise ValueError("Nonfinite reward in a preference comparison")
     wins = np.array([.5 if x["reward"] == y["reward"] else float(x["reward"] > y["reward"]) for x, y in zip(a, b)])
+    # A capped answer loses to a completed answer. With equal completion status, use the ordinary reward.
+    completion = np.array([int(x["ended"])-int(y["ended"]) for x, y in zip(a, b)])
+    finished = np.where(completion == 0, wins, completion > 0)
     gap = np.array([x["chars"]-y["chars"] for x, y in zip(a, b)], dtype=np.float64)
     z = np.tanh(gap/(gap.std() or 1.0))
     X, w = np.stack((np.ones_like(z), z), 1), np.zeros(2)
     ridge = np.array([1e-9, 1e-3])   # keeps the length slope finite when wins and lengths separate perfectly
     for _ in range(50):
-        p = 1/(1+np.exp(-X@w))
+        p = 1/(1+np.exp(np.clip(-X@w, -700, 700)))
         step = np.linalg.solve((X*(p*(1-p))[:, None]).T@X+np.diag(ridge), X.T@(p-wins)+ridge*w)
         w = w-step
         if np.abs(step).max() < 1e-10:
             break
     n = len(wins)
     return {"win": float(wins.mean()), "se": float(wins.std(ddof=1)/math.sqrt(n)) if n > 1 else None,
-            "win at equal length": float(1/(1+math.exp(-w[0]))),
+            "win at equal length": float(1/(1+math.exp(min(-w[0], 700)))),
+            "win completion first": float(finished.mean()),
             "reward gain": float(np.mean([x["reward"]-y["reward"] for x, y in zip(a, b)])), "prompts": n}
 
 
@@ -117,6 +123,9 @@ def main(argv=None):
         rows = read_json(folder/f"{args.split}.{m}.json")
         line = lengths(rows) | ({} if m == "sft" else compare(rows, reference))
         print(m, {k: round(v, 3) if isinstance(v, float) else v for k, v in line.items()}, flush=True)
+    if args.split == "test":
+        from .score import test_log_odds
+        test_log_odds(cfg, [m for m in args.models.split(",") if not m.startswith("teacher")])
 
 
 if __name__ == "__main__":

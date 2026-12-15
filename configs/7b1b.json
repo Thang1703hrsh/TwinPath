@@ -2,6 +2,6 @@
   "title": "Qwen2.5-7B → Llama-3.2-1B",
   "teacher": "Qwen/Qwen2.5-7B-Instruct",
   "student_base": "unsloth/Llama-3.2-1B",
-  "student_sft": "erbacher/Llama-3.2-Tulu-3-1B-SFT",
+  "student_sft": "vukien2301/llama-3.2-1b-deita-sft-student",
   "paper": "7b1b"
 }
