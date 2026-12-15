@@ -8,6 +8,7 @@
   python run.py --pair 7b1b --dry-run    print the job graph without running it
   python run.py --pair 7b1b --dev-only   train and select without running benchmarks or judging the test set
   python run.py --pair 7b1b --worker gpu-b   also run jobs on the GPU of the server gpu-b, reached by ssh
+  python run.py --pair 7b1b --hub NAME   also upload checkpoints and results to the Hugging Face account NAME
 
 Every job uses one GPU, and jobs run side by side as far as their dependencies allow. A finished job leaves a
 marker in runs/<pair>/done, so running the same command again continues where the last run stopped. Logs are in
@@ -34,12 +35,14 @@ from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
-from twinpath import remote
+from twinpath import hub, remote
 from twinpath.config import (CONTROLS, CTPD_VARIANTS, TWINPATH_ABLATIONS, TWINPATH_CANDIDATES,
                              control_trials, dense_candidates, load, pairs, read_json, runs_root, write_json)
 
 SHARDS = 2   # scoring and teacher reading split into this many jobs, independent of the number of GPUs
 ROOT = Path(__file__).resolve().parent
+ROUND = re.compile(r"(tp_main|tp_kd)_r\d+")   # checkpoints between rounds, removed by the cleanup job
+UPLOADS = ("twinpath", "final", "all")
 
 
 @dataclass
@@ -50,10 +53,60 @@ class Job:
     gpu: bool = True
     clears: list = field(default_factory=list)   # outputs that --redo removes
     everywhere: bool = False   # repeated on workers that keep their own copy of the run folder
+    upload: bool = False   # runs on this server, one upload at a time, beside the CPU jobs
 
 
-def graph(cfg, skip_check=False, dev_only=False):
-    """All jobs of one pair in order of priority: the longest chain of dependent jobs first, evaluations last."""
+def graph(cfg, skip_check=False, dev_only=False, namespace=None, upload="final", public=False):
+    """All jobs of one pair in order of priority: the longest chain of dependent jobs first, evaluations last.
+    With a Hugging Face namespace, upload jobs follow the checkpoints and the results."""
+    jobs = study(cfg, skip_check, dev_only)
+    return jobs+uploads(cfg, jobs, namespace, upload, public) if namespace else jobs
+
+
+def uploads(cfg, jobs, namespace, which="final", public=False):
+    """Upload jobs for the checkpoints in the graph, each as soon as its checkpoint exists, then the results.
+
+    twinpath  the TwinPath candidates, the matched KD control and the teacher after DPO
+    final     those, and every model of the final comparison, controls at the learning rate chosen on dev
+    all       every trained checkpoint, except the ones between rounds
+    """
+    if which not in UPLOADS:
+        raise ValueError(f"Upload {which!r} is not one of {', '.join(UPLOADS)}")
+    names = {j.name for j in jobs}
+    base = [sys.executable, "-m", "twinpath.hub", "--pair", cfg.pair, "--namespace", namespace,
+            *(["--public"] if public else [])]
+    out = []
+
+    def add(name, args, needs, checkpoints):
+        for checkpoint in checkpoints:   # a name too long for the Hub fails here, before the run
+            hub.repo_id(cfg, namespace, checkpoint)
+        out.append(Job(f"hub_{name}", base+args, list(needs), gpu=False, upload=True))
+
+    if which == "all":
+        for j in jobs:
+            if j.command[2] in ("twinpath.dense", "twinpath.prefs") and not ROUND.fullmatch(j.name):
+                add(j.name, ["--model", j.name], [j.name], [j.name])
+    else:
+        wanted = ["teacher_pos", *TWINPATH_CANDIDATES, "tp_kd"]
+        if which == "final":
+            wanted += [*CONTROLS, "tisdpo"]
+        for name in wanted:
+            trials = list(control_trials(cfg, name)) if name in CONTROLS else [name]
+            if name in CONTROLS and "select_final" in names and set(trials) <= names:
+                add(name, ["--model", name, "--chosen"], ["select_final", *trials], trials)
+            elif name not in CONTROLS and name in names:
+                add(name, ["--model", name], [name], [name])
+    # After a --dev-only run, the full run uploads the results again under another job name.
+    report = next((n for n in ("analysis", "select_final") if n in names), None)
+    if report:
+        hub.results_id(cfg, namespace)
+        out.append(Job("hub_results" if report == "analysis" else "hub_results_dev", base+["--results"], [report],
+                       gpu=False, upload=True))
+    return out
+
+
+def study(cfg, skip_check=False, dev_only=False):
+    """The jobs of the study itself."""
     pair, grid, rounds = cfg.pair, list(vars(cfg.twinpath.grid)), cfg.twinpath.rounds
     out = []
 
@@ -496,7 +549,8 @@ class Scheduler:
             process = subprocess.Popen(job.command, cwd=ROOT, env=env, stdout=log, stderr=subprocess.STDOUT,
                                        start_new_session=os.name == "posix")
         self.running[job.name] = (process, slot, time.time(), log)
-        self.say(f"start  {job.name}" + (f" on GPU {slot}" if slot else " on the CPU"))
+        self.say(f"start  {job.name}" + (f" on GPU {slot}" if slot else " to the Hugging Face Hub" if job.upload
+                                         else " on the CPU"))
 
     def finish(self, name):
         process, slot, begin, log = self.running.pop(name)
@@ -551,7 +605,14 @@ class Scheduler:
                         self.start(job, slot)
                     elif free:
                         settling = True
-                elif sum(s is None for _, s, _, _ in self.running.values()) < cpus:
+                elif job.upload:   # one upload at a time, so it never holds back the CPU jobs of the study
+                    if any(self.jobs[n].upload for n in self.running):
+                        continue
+                    if self.ready_on(job, None):
+                        self.start(job, None)
+                    else:
+                        settling = True
+                elif sum(s is None and not self.jobs[n].upload for n, (_, s, _, _) in self.running.items()) < cpus:
                     if self.ready_on(job, None):
                         self.start(job, None)
                     else:
@@ -632,6 +693,13 @@ def main():
                        help="on shared storage, how long a job waits before reading files written on another server")
     other.add_argument("--no-code-sync", action="store_true",
                        help="do not copy this repository to the workers, whose copy must then be identical")
+    hf = parser.add_argument_group("Hugging Face Hub", "Uploads run on this server while the study goes on, and need "
+                                                       "huggingface-cli login with a write token here only.")
+    hf.add_argument("--hub", metavar="NAMESPACE", help="upload checkpoints and results to this user or organization")
+    hf.add_argument("--hub-models", choices=UPLOADS, default="final",
+                    help="twinpath: the TwinPath candidates, the KD control and the teacher after DPO; final (default): "
+                         "also every model of the final comparison; all: every trained checkpoint")
+    hf.add_argument("--hub-public", action="store_true", help="create the repositories as public, not private")
     args = parser.parse_args()
     if args.train_seed is not None:
         if not 0 <= args.train_seed < 2**31:
@@ -639,7 +707,11 @@ def main():
         os.environ["TWINPATH_TRAIN_SEED"] = str(args.train_seed)
     if args.settle < 0:
         parser.error("--settle must not be negative")
+    if args.hub is not None and not hub.valid(args.hub):
+        parser.error(f"--hub {args.hub!r} is not a valid Hugging Face user or organization name")
     names = pairs() if args.pair == "all" else [args.pair]
+    if args.hub and not args.dry_run:
+        print(f"uploading to the Hugging Face Hub as {hub.check(args.hub)}, into {args.hub}", flush=True)
     cluster = None
     if args.worker and not args.dry_run:
         cluster = Cluster(workers_from(args), shlex.split(args.ssh), args.storage, args.settle, not args.no_code_sync)
@@ -652,7 +724,7 @@ def main():
         download(names, args.dev_only, cluster)
     for pair in names:
         cfg = load(pair)
-        jobs = graph(cfg, args.skip_check, args.dev_only)
+        jobs = graph(cfg, args.skip_check, args.dev_only, args.hub, args.hub_models, args.hub_public)
         known = {j.name: j for j in jobs}
         if cluster:
             cluster.prepare_run(cfg)

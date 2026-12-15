@@ -81,6 +81,28 @@ python run.py --pair 14b8b --dev-only --worker gpu-b
 - **Failures.** If the ssh connection breaks, the job on B stops and counts as failed. Run the same command again to resume. A copy on B belongs to one run folder of A, and `run.py` refuses a copy left by another run. `--redo` and the removal of intermediate checkpoints also apply to the copy.
 - **Status.** The tests in `tests/test_cluster.py` replace ssh with a local shell on one machine. The two-server mode has not run on real servers. Run the smoke test first.
 
+## Hugging Face Hub
+
+`--hub NAME` uploads checkpoints and results to the Hugging Face user or organization `NAME` while the study runs. Each checkpoint is uploaded as soon as its job finishes, so it survives the loss of a server. Log in once on the coordinating server with a token that can write: `huggingface-cli login`. Server B needs no token for uploads. `run.py` checks the login and the namespace before the first job.
+
+```bash
+python run.py --pair all --dev-only --worker gpu-b --hub NAME
+python run.py --pair all --skip-check --worker gpu-b --hub NAME
+```
+
+| `--hub-models` | Uploaded checkpoints | Size per run, `7b1b` / `14b8b` |
+|---|---|---|
+| `twinpath` | `tp_main`, `tp_span`, `tp_full`, `tp_kd` and the teacher's DPO adapter `teacher_pos` | about 10 GB / 65 GB |
+| `final` (default) | those, and `dpo`, `dpo_nll`, `ctpd_origin`, `ctpd_nll` at the learning rate chosen on dev, and `tisdpo` | about 25 GB / 145 GB |
+| `all` | every trained checkpoint except those between rounds | about 80 GB / 500 GB |
+
+- **Names.** One model repository per checkpoint, named after the pair and the run: `NAME/Llama-3.2-1B-twinpath-7b1b-tp_main`, `NAME/Llama-3.1-8B-twinpath-14b8b-dpo_lr2`, or `NAME/Qwen2.5-7B-Instruct-twinpath-7b1b-teacher_pos` for the LoRA adapter. Student names start with Llama, as the Llama licences ask of derived models. A repeat with `--train-seed 42` adds `-seed42` after the pair. Each repository gets a model card with the pair, the seed, the starting model and its revision, and `training.json`.
+- **Results.** The dataset repository `NAME/twinpath-<run>-results` receives the report and tables of `results/<run>/`, the development choices, the reward judgments and answers, the benchmark scores, the training summaries, the settings and the time of each job. Data files, paths, logs and server names are not uploaded. It is uploaded after `select_final` in a `--dev-only` run and again after `analysis`.
+- **Privacy.** New repositories are private. `--hub-public` creates them public. The visibility of an existing repository does not change.
+- **Scheduling.** Uploads run on the coordinating server, one at a time, beside the CPU jobs, and no job waits for them. A failed upload is reported like a failed job. Run the same command again to retry it.
+- **Repeats.** An upload is one commit, so an interrupted upload leaves the repository unchanged. Uploading again replaces the files. After `--redo tp_main`, also redo `hub_tp_main`.
+- **Storage.** The Hub limits the private storage of an account by plan. The sizes in the table are estimates from bfloat16 weights.
+
 ## Light run
 
 The results below describe the original pilot. The revised experiment uses matched rounds, a second two-path setting and automatic baseline tuning. The original test prompts have already informed the redesign. Treat a repeat on those prompts as exploratory and use fresh questions for confirmatory claims.
@@ -209,4 +231,4 @@ Intervals in a report describe variation over benchmark questions or preference 
 
 ## Layout
 
-`run.py` holds the job graph and the scheduler, which also starts jobs on other servers through `twinpath/remote.py`. Each file in `twinpath/` is one stage and explains its method at the top: `data`, `score`, `weights`, `prefs` (DPO, TIS-DPO, CTPD), `sample`, `read`, `dense` (TwinPath), `judge`, `choose`, `evaluate`, `analysis`. Settings are in `configs/`.
+`run.py` holds the job graph and the scheduler, which also starts jobs on other servers through `twinpath/remote.py` and uploads to the Hugging Face Hub through `twinpath/hub.py`. Each file in `twinpath/` is one stage and explains its method at the top: `data`, `score`, `weights`, `prefs` (DPO, TIS-DPO, CTPD), `sample`, `read`, `dense` (TwinPath), `judge`, `choose`, `evaluate`, `analysis`. Settings are in `configs/`.
