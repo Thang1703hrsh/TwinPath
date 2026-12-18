@@ -107,9 +107,21 @@ def main(argv=None):
     parser.add_argument("--pair", required=True)
     parser.add_argument("--split", choices=["dev", "test"], required=True)
     parser.add_argument("--models", required=True)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--answers-only", action="store_true")
+    mode.add_argument("--rewards-only", action="store_true")
+    mode.add_argument("--labels-only", action="store_true")
     args = parser.parse_args(argv)
     cfg = load(args.pair)
     folder = cfg.out/"judge"
+    if args.labels_only:
+        from .score import label_log_odds
+        label_log_odds(cfg, [m for m in args.models.split(",") if not m.startswith("teacher")], args.split)
+        return
+    if args.answers_only:
+        for name in args.models.split(","):
+            answers(cfg, args.split, name)
+        return
     todo = [m for m in args.models.split(",") if not (folder/f"{args.split}.{m}.json").exists()]
     given = {m: answers(cfg, args.split, m) for m in todo}
     if todo:
@@ -123,7 +135,7 @@ def main(argv=None):
         rows = read_json(folder/f"{args.split}.{m}.json")
         line = lengths(rows) | ({} if m == "sft" else compare(rows, reference))
         print(m, {k: round(v, 3) if isinstance(v, float) else v for k, v in line.items()}, flush=True)
-    if args.split == "test":
+    if args.split == "test" and not args.rewards_only:
         from .score import test_log_odds
         test_log_odds(cfg, [m for m in args.models.split(",") if not m.startswith("teacher")])
 

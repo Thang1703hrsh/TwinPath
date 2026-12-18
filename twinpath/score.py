@@ -48,30 +48,40 @@ def score(model, items, budget):
 
 
 def test_log_odds(cfg, students):
-    """Score complete, untied test pairs in identical student tokens, independently of generated answers."""
-    folder = cfg.out/"judge"/"labels"
+    label_log_odds(cfg, students, "test")
+
+
+def label_log_odds(cfg, students, split):
+    """Score complete, untied pairs in identical student tokens, independently of generated answers."""
+    if split not in ("dev", "test"):
+        raise ValueError("Expected dev or test")
+    folder = cfg.out/"judge"/("labels" if split == "test" else "dev_labels")
     pending = [name for name in students if not (folder/f"{name}.json").exists()]
     if not pending:
         return
     tok = tokenizer(cfg.student_sft)
-    rows = untied(cfg, "test")
+    rows = untied(cfg, split)
     items, ids = [], []
     for row, (p, c, r) in zip(rows, views(cfg, "student", rows), strict=True):
         if c[-1] == r[-1] == tok.eos_token_id and c != r:
             ids.append(row["id"])
             items.extend(((p, c), (p, r)))
     if len(set(ids)) != len(ids):
-        raise ValueError("Repeated prompt ID in labeled test data")
-    print(f"Scoring {len(ids)}/{len(rows)} complete, untied test pairs", flush=True)
+        raise ValueError(f"Repeated prompt ID in labeled {split} data")
+    print(f"Scoring {len(ids)}/{len(rows)} complete, untied {split} pairs", flush=True)
     if not items:
+        if split == "dev":
+            for name in pending:
+                write_json(folder/f"{name}.json", {})
         return
     for name in pending:
-        path = cfg.student_sft if name == "sft" else str(cfg.out/"models"/selected_model(cfg, name))
+        checkpoint = selected_model(cfg, name) if split == "test" else name
+        path = cfg.student_sft if name == "sft" else str(cfg.out/"models"/checkpoint)
         model = frozen(path, device())
         logps = score(model, items, cfg.score.tokens)
         odds = [float(c.sum(dtype=np.float64)-r.sum(dtype=np.float64)) for c, r in zip(logps[::2], logps[1::2], strict=True)]
         if not np.isfinite(odds).all():
-            raise ValueError(f"Nonfinite test log odds for {name}")
+            raise ValueError(f"Nonfinite {split} log odds for {name}")
         write_json(folder/f"{name}.json", dict(zip(ids, odds, strict=True)))
         del model
         free()

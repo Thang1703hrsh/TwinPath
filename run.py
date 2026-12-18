@@ -1,12 +1,13 @@
 """Run the whole study of one teacher-student pair on the GPUs of this server, and of other servers if given.
 
-  python run.py --pair 7b1b              Qwen2.5-7B  -> Llama-3.2-1B
+  python run.py --pair 7b1b              Qwen2.5-7B  -> Llama-3.2-1B, quality profile, seed 0
   python run.py --pair 14b8b             Qwen2.5-14B -> Llama-3.1-8B
   python run.py --pair all               both, one after the other
   python run.py --pair smoke             every stage on a few rows, to check the installation
   python run.py --pair light             two rounds and two benchmarks on 8,000 raw rows
   python run.py --pair 7b1b --dry-run    print the job graph without running it
   python run.py --pair 7b1b --dev-only   train and select without running benchmarks or judging the test set
+  python run.py --pair 7b1b --profile study   every table, ablation and diagnostic of the full study
   python run.py --pair 7b1b --worker gpu-b   also run jobs on the GPU of the server gpu-b, reached by ssh
   python run.py --pair 7b1b --hub NAME   also upload checkpoints and results to the Hugging Face account NAME
 
@@ -36,8 +37,9 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
 from twinpath import hub, remote
-from twinpath.config import (CONTROLS, CTPD_VARIANTS, TWINPATH_ABLATIONS, TWINPATH_CANDIDATES,
-                             control_trials, dense_candidates, load, pairs, read_json, runs_root, write_json)
+from twinpath.config import (CONTROLS, CTPD_VARIANTS, PROFILES, TWINPATH_ABLATIONS, TWINPATH_CANDIDATES,
+                             control_trials, dense_candidates, focused, load, pairs, quality, read_json, reuse_pilot,
+                             runs_root, write_json)
 
 SHARDS = 2   # scoring and teacher reading split into this many jobs, independent of the number of GPUs
 ROOT = Path(__file__).resolve().parent
@@ -56,10 +58,10 @@ class Job:
     upload: bool = False   # runs on this server, one upload at a time, beside the CPU jobs
 
 
-def graph(cfg, skip_check=False, dev_only=False, namespace=None, upload="final", public=False):
+def graph(cfg, skip_check=False, dev_only=False, dense_only=False, namespace=None, upload="final", public=False):
     """All jobs of one pair in order of priority: the longest chain of dependent jobs first, evaluations last.
     With a Hugging Face namespace, upload jobs follow the checkpoints and the results."""
-    jobs = study(cfg, skip_check, dev_only)
+    jobs = study(cfg, skip_check, dev_only, dense_only)
     return jobs+uploads(cfg, jobs, namespace, upload, public) if namespace else jobs
 
 
@@ -105,9 +107,11 @@ def uploads(cfg, jobs, namespace, which="final", public=False):
     return out
 
 
-def study(cfg, skip_check=False, dev_only=False):
-    """The jobs of the study itself."""
+def study(cfg, skip_check=False, dev_only=False, dense_only=False):
+    """The jobs of the study itself, for the profile in cfg."""
     pair, grid, rounds = cfg.pair, list(vars(cfg.twinpath.grid)), cfg.twinpath.rounds
+    fast = focused(cfg)
+    origin_only = fast or pair == "light"
     out = []
 
     def job(name, module, *args, needs=(), gpu=True, clears=(), everywhere=False):
@@ -121,16 +125,45 @@ def study(cfg, skip_check=False, dev_only=False):
 
     job("data", "data", gpu=False)
     start = [job(f"eval_{m}", "evaluate", "--model", m, clears=[f"eval/{m}"]) for m in ("teacher", "base", "sft")]
-    gate = [] if skip_check or dev_only else [job("check", "check", needs=start, gpu=False)]
+    gate = [] if skip_check or dev_only or dense_only else [job("check", "check", needs=start, gpu=False)]
     ready = ["data", *gate]
+
+    def judge(name, split, models, needs, fresh):
+        # Generate independent models concurrently. Keep the original model order and reward batches.
+        files = [f"judge/{split}.{m}.json" for m in fresh]
+        if fast:
+            answer_jobs = []
+            for index in range(SHARDS):
+                group = fresh[index::SHARDS]
+                if not group:
+                    continue
+                pending = needs if split == "test" else list(dict.fromkeys(
+                    dep for m in group for dep in (ready if m == "sft" or m == "teacher"
+                                                 else ["teacher_pos" if m == "teacher_dpo" else m])))
+                stage = job(f"{name}_answers.{index}", "judge", "--split", split, "--answers-only",
+                            "--models", ",".join(group), needs=list(pending),
+                            clears=[f"judge/{split}.{m}.answers.json" for m in group])
+                answer_jobs.append(stage)
+            needs = [*needs, *answer_jobs]
+        else:
+            files += [f"judge/{split}.{m}.answers.json" for m in fresh]
+        if split == "test" and not fast:
+            files.append("judge/labels")
+        flags = ["--rewards-only"] if fast and split == "test" else []
+        return job(name, "judge", "--split", split, *flags, "--models", ",".join(models), needs=needs, clears=files)
 
     teacher_sft = sharded("score_teacher_sft", "score", "--side", "teacher", "--role", "sft", needs=ready)
     for role in ("pos", "neg"):
         job(f"teacher_{role}", "prefs", "--job", f"teacher_{role}", needs=teacher_sft)
+    if quality(cfg):
+        positive = sharded("score_teacher_pos", "score", "--side", "teacher", "--role", "pos", needs=["teacher_pos"])
+        job("calibrate", "calibrate", needs=teacher_sft+positive, gpu=False, clears=["calibration.json"])
     read = {}
 
     def reading(name, needs=ready):
         """Jobs that read one set of paths, after a job that writes them."""
+        if fast and name == "k1":
+            return reading("r1")
         if name not in read:
             if name == "k1":
                 sampled = "sample_r1"
@@ -138,7 +171,8 @@ def study(cfg, skip_check=False, dev_only=False):
                 sampled = job(f"sample_{name}", "sample", "--set", name,
                               needs=["teacher_pos"] if name.startswith("t") else needs, gpu=name != "chosen")
             prereqs = [sampled] if name.startswith(("k", "b")) else [sampled, "teacher_pos"]
-            read[name] = sharded(f"read_{name}", "read", "--set", name, needs=prereqs)
+            flags = ["--also-k1"] if fast and name == "r1" else []
+            read[name] = sharded(f"read_{name}", "read", "--set", name, *flags, needs=prereqs)
         return read[name]
 
     def paths(styles, k, needs=ready):
@@ -147,13 +181,20 @@ def study(cfg, skip_check=False, dev_only=False):
                 *(reading(f"t{k}") if styles != {"student"} else [])]
 
     style = {g: getattr(o, "paths", "student") for g, o in vars(cfg.twinpath.grid).items()}
-    cal = reading("cal")
+    cal = [] if fast else reading("cal")
     candidates = dense_candidates(cfg)
-    for g in grid:
-        job(g, "dense", "--job", g, needs=paths({style[g]}, 1)+cal, clears=[f"models/{g}"])
+    for g in (candidates if fast else grid):
+        dependencies = paths({style[g]}, 1)+cal
+        if g == "tp_calibrated":
+            dependencies.append("calibrate")
+        if reuse_pilot(cfg) and g in candidates:
+            control_read = reading("b1")
+            dependencies.append("sample_b1")
+            if quality(cfg):
+                dependencies.extend(control_read)
+        job(g, "dense", "--job", g, needs=dependencies, clears=[f"models/{g}"])
     judged = ["sft", *candidates]
-    job("judge_dev", "judge", "--split", "dev", "--models", ",".join(judged), needs=candidates,
-        clears=[f"judge/dev.{m}.json" for m in judged]+[f"judge/dev.{m}.answers.json" for m in judged])
+    judge("judge_dev", "dev", judged, candidates, judged)
     job("select", "choose", needs=["judge_dev"], gpu=False)
 
     previous = {}
@@ -163,8 +204,13 @@ def study(cfg, skip_check=False, dev_only=False):
         # Each branch also needs the other branch's path IDs for the common prompt cohort.
         for branch, own, other in (("tp_main", main, [f"sample_b{k}", f"sample_k{k}" if k > 1 else "sample_r1"]),
                                    ("tp_kd", kd, [f"sample_t{k}", f"sample_r{k}"])):
+            if k == 1 and branch == "tp_main" and reuse_pilot(cfg):
+                previous[branch] = "select"
+                continue
             name = branch if k == rounds else f"{branch}_r{k}"
-            previous[branch] = job(name, "dense", "--job", name, needs=["select", *own, *other, *cal],
+            if quality(cfg):
+                other = kd if branch == "tp_main" else main
+            previous[branch] = job(name, "dense", "--job", name, needs=list(dict.fromkeys(["select", *own, *other, *cal])),
                                    clears=[f"models/{name}"])
     job("cleanup", "cleanup", needs=["tp_main", "tp_kd"], gpu=False, everywhere=True)
 
@@ -182,18 +228,19 @@ def study(cfg, skip_check=False, dev_only=False):
 
     for name in ("dpo", "dpo_neg", "dpo_nll"):
         preference_jobs(name, student_sft)
-    scores = list(teacher_sft) if pair == "light" else teacher_sft+student_sft
+    scores = list(teacher_sft) if origin_only else teacher_sft+student_sft
     for side, role, model in (("teacher", "pos", "teacher_pos"), ("teacher", "neg", "teacher_neg"),
                               ("student", "pos", "dpo"), ("student", "neg", "dpo_neg")):
-        jobs = sharded(f"score_{side}_{role}", "score", "--side", side, "--role", role, needs=[model])
-        if pair != "light" or side == "teacher":
+        jobs = (positive if quality(cfg) and model == "teacher_pos" else
+                sharded(f"score_{side}_{role}", "score", "--side", side, "--role", role, needs=[model]))
+        if not origin_only or side == "teacher":
             scores += jobs
         if model == "teacher_pos":
             job("tp_span", "prefs", "--job", "tp_span", needs=teacher_sft+student_sft+jobs,
                 clears=["models/tp_span"])
             student_main = sharded("score_student_main", "score", "--side", "student", "--role", "main", needs=["tp_main"])
             job("tp_full", "prefs", "--job", "tp_full", needs=teacher_sft+student_main+jobs, clears=["models/tp_full"])
-    flags = ["--origin-only"] if pair == "light" else []
+    flags = ["--origin-only"] if origin_only else []
     job("weights", "weights", *flags, needs=scores, gpu=False)
     preference = ["tisdpo", *(f"ctpd_{v}" for v in CTPD_VARIANTS), "ctpd_nll"]
     for name in preference:
@@ -202,38 +249,54 @@ def study(cfg, skip_check=False, dev_only=False):
     trials = [trial for base in CONTROLS for trial in control_trials(cfg, base)]
     finalists = [*trials, *TWINPATH_CANDIDATES, "tp_kd"]
     comparisons = [*finalists, "teacher", "teacher_dpo"]
-    job("judge_finalists", "judge", "--split", "dev", "--models", ",".join(["sft", *comparisons]),
-        needs=["judge_dev", "teacher_pos", *finalists],
-        clears=[f"judge/dev.{m}{suffix}.json" for m in comparisons for suffix in ("", ".answers")])
-    job("select_final", "choose", "--final", needs=["judge_finalists"], gpu=False)
+    judge("judge_finalists", "dev", ["sft", *comparisons], ["judge_dev", "teacher_pos", *finalists], comparisons)
+    final_needs = ["judge_finalists"]
+    if quality(cfg):
+        for i in range(SHARDS):
+            group = ["sft", *finalists][i::SHARDS]
+            final_needs.append(job(f"dev_labels.{i}", "judge", "--split", "dev", "--labels-only",
+                                   "--models", ",".join(group), needs=["data", *(m for m in group if m != "sft")],
+                                   clears=[f"judge/dev_labels/{m}.json" for m in group]))
+    job("select_final", "choose", "--final", needs=final_needs, gpu=False)
     models = ["dpo", "dpo_nll", *preference, *grid, *TWINPATH_ABLATIONS, *TWINPATH_CANDIDATES, "tp_kd"]
+    if fast:
+        models = [*CONTROLS, *TWINPATH_CANDIDATES, "tp_kd"]
     if cfg.eval.models:   # the smoke test scores only a few models
         models = [m for m in models if m in cfg.eval.models]
-    evaluations = [job("eval_teacher_dpo", "evaluate", "--model", "teacher_dpo", needs=["teacher_pos", "select_final"],
+    # A resumed --dev-only run already has select_final. Require this invocation's gate directly.
+    approved = ["select_final", *gate]
+    evaluations = [job("eval_teacher_dpo", "evaluate", "--model", "teacher_dpo", needs=["teacher_pos", *approved],
                        clears=["eval/teacher_dpo"])]
-    evaluations += [job(f"eval_{m}", "evaluate", "--model", m, needs=[m, "select_final"],
+    evaluations += [job(f"eval_{m}", "evaluate", "--model", m, needs=[m, *approved],
                         clears=[f"eval/{m}"]) for m in models]
     final = ["sft", *CONTROLS, *TWINPATH_CANDIDATES, "tp_kd", "teacher", "teacher_dpo"]
-    if cfg.pair != "light":
+    if not origin_only:
         final.append("tisdpo")
-    job("judge_test", "judge", "--split", "test", "--models", ",".join(final),
-        needs=["select_final", *(["tisdpo"] if "tisdpo" in final else [])],
-        clears=[f"judge/test.{m}.json" for m in final]+[f"judge/test.{m}.answers.json" for m in final]+["judge/labels"])
-    job("analysis", "analysis", needs=[*start, *evaluations, "judge_test", "select", "weights"], gpu=False)
+    judge("judge_test", "test", final, [*approved, *(["tisdpo"] if "tisdpo" in final else [])], final)
+    labels = []
+    if fast:
+        labels = [job("test_labels", "judge", "--split", "test", "--labels-only", "--models", ",".join(final),
+                      needs=approved, clears=["judge/labels"])]
+    job("analysis", "analysis", needs=[*start, *gate, *evaluations, "judge_test", *labels, "select", "weights"], gpu=False)
     names = [j.name for j in out]
     missing = {n for j in out for n in j.needs} - set(names)
     if missing or len(set(names)) != len(names):
         raise ValueError(f"Broken job graph: unknown {missing} or repeated names")
-    if dev_only or cfg.pair == "light":
-        # Light runs keep just the jobs needed for the reported models.
+    if dense_only or dev_only or origin_only:
+        # Keep the ancestors of the requested outputs, so all shorter runs can resume.
         by_name = {j.name: j for j in out}
-        needed, todo = set(), ["select_final" if dev_only else "analysis", "cleanup"]
+        needed, todo = set(), ["cleanup"]
+        if not dense_only:
+            todo.append("select_final" if dev_only else "analysis")
         while todo:
             name = todo.pop()
             if name not in needed:
                 needed.add(name)
                 todo.extend(by_name[name].needs)
-        return [j for j in out if j.name in needed]
+        out = [j for j in out if j.name in needed]
+        if fast:
+            # Overlap judging with the long benchmark queue on the other GPU.
+            out.sort(key=lambda j: 2 if j.name == "analysis" else int(j.name.startswith("eval_") and j.name not in start))
     return out
 
 
@@ -306,8 +369,9 @@ class Cluster:
     def line(worker, argv, env=None):
         """A shell command that runs Python with these arguments in the repository on the worker."""
         values = {"PYTHONUNBUFFERED": "1", "TOKENIZERS_PARALLELISM": "false", "TWINPATH_RUNS": worker.runs}
-        if "TWINPATH_TRAIN_SEED" in os.environ:
-            values["TWINPATH_TRAIN_SEED"] = os.environ["TWINPATH_TRAIN_SEED"]
+        for key in ("TWINPATH_TRAIN_SEED", "TWINPATH_PROFILE"):
+            if key in os.environ:
+                values[key] = os.environ[key]
         values |= env or {}
         run = " ".join(["exec env", *(f"{k}={shlex.quote(v)}" for k, v in values.items()),
                         *map(shlex.quote, [worker.python, *argv])])
@@ -559,10 +623,11 @@ class Scheduler:
             for where in self.cluster.mirror(self.cfg, job, log):
                 self.say(f"note: {name} failed on {where}, whose copy keeps those files")
         log.close()
-        seconds = round(time.time()-begin)
+        elapsed = time.time()-begin
+        seconds = round(elapsed)
         if process.returncode == 0:
             self.ended[name], self.hosts[name] = (host, time.time()), host
-            write_json(self.marker(name), {"seconds": seconds, "gpu": slot.gpu if slot else None, "host": host,
+            write_json(self.marker(name), {"seconds": round(elapsed, 3), "gpu": slot.gpu if slot else None, "host": host,
                                            "finished": time.strftime("%Y-%m-%d %H:%M:%S")})
             self.say(f"done   {name} after {seconds//60} min {seconds%60} s")
         else:
@@ -590,6 +655,7 @@ class Scheduler:
 
     def run(self):
         self.done_folder.mkdir(parents=True, exist_ok=True)
+        started = time.monotonic()
         free, cpus = list(self.gpus), 2   # at most two CPU jobs at once
         self.say(f"{len(self.jobs)} jobs, {sum(self.is_done(n) for n in self.jobs)} already done, "
                  f"GPUs {', '.join(map(str, self.gpus))}")
@@ -619,7 +685,7 @@ class Scheduler:
                         settling = True
             if not self.running and not settling:
                 break
-            time.sleep(2)
+            time.sleep(2 if self.cluster else .5)
             for name in [n for n, (p, *_) in self.running.items() if p.poll() is not None]:
                 slot = self.running[name][1]
                 self.finish(name)
@@ -630,6 +696,18 @@ class Scheduler:
             self.say(f"skipped {name}: needs {', '.join(self.blocked(self.jobs[name])) or 'jobs that did not run'}")
         self.say(f"finished: {sum(self.is_done(n) for n in self.jobs)}/{len(self.jobs)} jobs done, "
                  f"{len(self.failed)} failed, {len(left)} skipped")
+        durations = {}
+        for name in self.jobs:
+            if self.is_done(name):
+                marker = read_json(self.marker(name))
+                if marker.get("gpu") is not None:
+                    durations[name] = marker["seconds"]
+        write_json(self.cfg.out/"timing.json", {
+            "profile": getattr(self.cfg, "profile", "study"),
+            "last invocation wall seconds": round(time.monotonic()-started, 3),
+            "completed GPU job hours including resumed jobs": sum(durations.values())/3600,
+            "completed GPU job seconds": dict(sorted(durations.items(), key=lambda x: -x[1])),
+        })
         return not self.failed and not left
 
 
@@ -668,13 +746,20 @@ def download(names, dev_only, cluster):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--pair", required=True, help="7b1b, 14b8b, light, smoke, or all")
+    parser.add_argument("--profile", choices=PROFILES, default=os.environ.get("TWINPATH_PROFILE", "quality"),
+                        help="quality (default) keeps the main comparison and adds teacher calibration, fixed-stop "
+                             "pilots and development preference checks; balanced adds equal-answer weighting to fast; "
+                             "fast keeps the main comparison only; study runs every table, ablation and diagnostic")
     parser.add_argument("--gpus", help="comma-separated GPU indices of this server, by default all, or none")
     parser.add_argument("--train-seed", type=int, help="change training randomness while keeping evaluation fixed")
     parser.add_argument("--only", help="comma-separated job names; their needs must already be done")
     parser.add_argument("--redo", help="comma-separated job names to run again, with their old outputs removed")
     parser.add_argument("--skip-check", action="store_true", help="do not compare the chosen models with the paper first")
-    parser.add_argument("--dev-only", action="store_true",
-                        help="stop at development selection and skip all benchmarks, the paper check and test judgments")
+    stop = parser.add_mutually_exclusive_group()
+    stop.add_argument("--dev-only", action="store_true",
+                      help="stop at development selection and skip all benchmarks, the paper check and test judgments")
+    stop.add_argument("--dense-only", action="store_true",
+                      help="stop after dense TwinPath and its matched KD control, before labeled student training")
     parser.add_argument("--dry-run", action="store_true")
     other = parser.add_argument_group("other servers", "GPU jobs also run on these servers. This server keeps every "
                                                        "result and must stay on until the run ends.")
@@ -701,6 +786,7 @@ def main():
                          "also every model of the final comparison; all: every trained checkpoint")
     hf.add_argument("--hub-public", action="store_true", help="create the repositories as public, not private")
     args = parser.parse_args()
+    os.environ["TWINPATH_PROFILE"] = args.profile
     if args.train_seed is not None:
         if not 0 <= args.train_seed < 2**31:
             parser.error("--train-seed must be between 0 and 2147483647")
@@ -721,10 +807,10 @@ def main():
         raise SystemExit("No GPU found. Pass --gpus or --worker, or run with --dry-run to see the plan.")
     ok = True
     if not args.dry_run and not args.only:
-        download(names, args.dev_only, cluster)
+        download(names, args.dev_only or args.dense_only, cluster)
     for pair in names:
         cfg = load(pair)
-        jobs = graph(cfg, args.skip_check, args.dev_only, args.hub, args.hub_models, args.hub_public)
+        jobs = graph(cfg, args.skip_check, args.dev_only, args.dense_only, args.hub, args.hub_models, args.hub_public)
         known = {j.name: j for j in jobs}
         if cluster:
             cluster.prepare_run(cfg)

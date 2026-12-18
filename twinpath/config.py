@@ -12,6 +12,49 @@ CTPD_VARIANTS = ("origin", "average", "random", "student_est", "teacher_student"
 TWINPATH_CANDIDATES = ("tp_main", "tp_span", "tp_full")   # complete runs, the final choice is one of them
 TWINPATH_ABLATIONS = ("tp_nll", "tp_joint", "tp_pair", "tp_offpolicy")
 CONTROLS = ("dpo", "dpo_nll", "ctpd_origin", "ctpd_nll")
+PROFILES = ("study", "fast", "balanced", "quality")
+MIX_GRID = (0.25, 0.5, 0.75)
+
+
+def quality(cfg):
+    return getattr(cfg, "profile", "study") == "quality"
+
+
+def focused(cfg):
+    return getattr(cfg, "profile", "study") in ("fast", "balanced", "quality")
+
+
+def pilot_options(cfg, name):
+    options = vars(vars(cfg.twinpath.grid)[name]).copy()
+    if name == "tp_calibrated":
+        alpha = read_json(cfg.out/"calibration.json")["alpha"]
+        if alpha not in MIX_GRID:
+            raise ValueError(f"Invalid calibrated alpha {alpha}")
+        options["alpha"] = alpha
+    return options
+
+
+def reuse_pilot(cfg):
+    return focused(cfg) and cfg.twinpath.rounds > 1
+
+
+def round_checkpoint(cfg, branch, k):
+    """Both generation and the next optimizer must read the same FP32 round checkpoint."""
+    folder = cfg.out/"models"
+    if branch == "tp_main" and k == 1 and reuse_pilot(cfg):
+        choice = read_json(cfg.out/"select.json")
+        name = choice["chosen"]
+        if name not in dense_candidates(cfg):
+            raise ValueError(f"Invalid first-round checkpoint {name}")
+        record = read_json(folder/name/"training.json")
+        expected = pilot_options(cfg, name)
+        if (record.get("job") != name or record.get("train_seed") != cfg.train_seed
+                or not record.get("matched prompts") or record.get("precision") != "float32"
+                or record.get("schedule rounds") != cfg.twinpath.rounds
+                or any(record["options"].get(k) != v or choice.get(k) != v for k, v in expected.items())):
+            raise ValueError(f"Incompatible first-round checkpoint {name}. Use a fresh run directory.")
+        return folder/name
+    return folder/f"{branch}_r{k}"
 
 
 def control_trials(cfg, name):
@@ -82,8 +125,17 @@ def local(name):
 
 def load(pair):
     settings = merge(read("defaults"), read(pair))
+    profile = os.environ.get("TWINPATH_PROFILE", "study")
+    if profile not in PROFILES:
+        raise ValueError(f"Unknown profile {profile}")
+    if profile in ("balanced", "quality"):
+        grid = settings["twinpath"]["grid"]
+        grid["tp_twin_balanced"] = grid["tp_twin_stop"] | {"equal_answers": True}
+        if profile == "quality":
+            for name, alpha in (("tp_pre", 0.), ("tp_post", 1.), ("tp_calibrated", None)):
+                grid[name] = grid["tp_twin"] | {"alpha": alpha, "stop_anchor": 1.}
     cfg = namespace(settings)
-    cfg.pair, cfg.raw = pair, settings
+    cfg.pair, cfg.raw, cfg.profile = pair, settings, profile
     if not cfg.control_lrs or any(not 0 < rate < float("inf") for rate in cfg.control_lrs):
         raise ValueError("control_lrs must contain positive finite learning rates")
     # Keep the held-out splits and evaluation draws fixed when repeating the training.
@@ -91,12 +143,14 @@ def load(pair):
     if not 0 <= cfg.train_seed < 2**31:
         raise ValueError("Training seed must be between 0 and 2147483647")
     cfg.run_name = pair if cfg.train_seed == cfg.seed else f"{pair}-seed{cfg.train_seed}"
+    if focused(cfg):
+        cfg.run_name += f"-{profile}"
     cfg.out = runs_root()/cfg.run_name
     return cfg
 
 
 def runs_root():
-    """TWINPATH_RUNS, or runs/ in this repository: the folder that holds one run folder per pair and seed."""
+    """TWINPATH_RUNS, or runs/ in this repository: the folder that holds one run folder per pair, seed and profile."""
     return Path(os.environ.get("TWINPATH_RUNS", ROOT/"runs"))
 
 

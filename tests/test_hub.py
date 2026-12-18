@@ -90,6 +90,18 @@ class GraphTest(unittest.TestCase):
         self.assertEqual(few, {"hub_teacher_pos", "hub_tp_main", "hub_tp_span", "hub_tp_full", "hub_tp_kd", "hub_results"})
         self.assertTrue(all("--public" in j.command for j in run.graph(cfg, namespace="me", public=True) if j.upload))
 
+    def test_the_quality_profile_uploads_its_own_models_under_its_own_names(self):
+        with patch.dict("os.environ", TWINPATH_PROFILE="quality"):
+            cfg = settings.load("7b1b")
+            self.assertEqual(hub.repo_id(cfg, "me", "tp_main"), "me/Llama-3.2-1B-twinpath-7b1b-quality-tp_main")
+            final = {j.name for j in run.graph(cfg, namespace="me") if j.upload}
+            self.assertEqual(final, {"hub_teacher_pos", "hub_tp_main", "hub_tp_span", "hub_tp_full", "hub_tp_kd",
+                                     "hub_dpo", "hub_dpo_nll", "hub_ctpd_origin", "hub_ctpd_nll", "hub_results"})
+            everything = {j.name for j in run.graph(cfg, namespace="me", upload="all") if j.upload}
+            self.assertTrue({"hub_tp_pre", "hub_tp_post", "hub_tp_calibrated", "hub_tp_twin_balanced"} <= everything)
+            dense = {j.name for j in run.graph(cfg, dense_only=True, namespace="me") if j.upload}
+            self.assertEqual(dense, {"hub_teacher_pos", "hub_tp_main", "hub_tp_kd"})
+
 
 class UploadTest(unittest.TestCase):
     def setUp(self):

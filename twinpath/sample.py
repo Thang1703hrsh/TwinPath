@@ -15,7 +15,7 @@ import argparse
 import random
 from collections import Counter
 
-from .config import load, read_jsonl, write_json, write_jsonl
+from .config import load, read_jsonl, round_checkpoint, write_json, write_jsonl
 from .events import byte_tokens
 from .generate import generate
 from .text import answer_ids, cut, normal, prompt_ids, spells_control, stop_ids, tokenizer
@@ -85,7 +85,7 @@ def main(argv=None):
             model = cfg.teacher
         elif name[0] in "rk" and k > 1:
             branch = "tp_kd" if name[0] == "k" else "tp_main"
-            model = cfg.out/"models"/f"{branch}_r{k-1}"
+            model = round_checkpoint(cfg, branch, k-1)
         else:
             raise ValueError(f"Unexpected set {name}")
     rows = rows[a:b]

@@ -156,7 +156,7 @@ class SchedulerTest(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.out = Path(self.temp.name)/"tiny"
-        self.record = Path(self.temp.name)/"order.txt"
+        self.record = Path(self.temp.name)/"order"
         self.cfg = settings.namespace({"pair": "tiny"})
         self.cfg.out = self.out
 
@@ -164,13 +164,17 @@ class SchedulerTest(unittest.TestCase):
         self.temp.cleanup()
 
     def job(self, name, needs=(), gpu=True, code=0, seconds=0.2):
-        script = (f"import os, time; time.sleep({seconds}); "
-                  f"open({str(self.record)!r}, 'a').write({name!r}+' '+os.environ['CUDA_VISIBLE_DEVICES']+'\\n'); "
+        # Concurrent appends from different processes can overwrite a line on Windows.
+        script = (f"import os, time, pathlib; time.sleep({seconds}); "
+                  f"folder = pathlib.Path({str(self.record)!r}); folder.mkdir(exist_ok=True); "
+                  f"(folder / (str(time.monotonic_ns())+'-'+str(os.getpid()))).write_text("
+                  f"{name!r}+' '+os.environ['CUDA_VISIBLE_DEVICES']); "
                   f"raise SystemExit({code})")
         return run.Job(name, [sys.executable, "-c", script], list(needs), gpu)
 
     def lines(self):
-        return [line.split() for line in self.record.read_text().splitlines()]
+        files = sorted(self.record.iterdir(), key=lambda p: int(p.name.split("-")[0]))
+        return [p.read_text().split() for p in files]
 
     def test_order_gpus_failures_and_resume(self):
         jobs = [self.job("a"), self.job("b", ["a"]), self.job("c", ["a"]), self.job("cpu", gpu=False),
@@ -185,10 +189,18 @@ class SchedulerTest(unittest.TestCase):
         self.assertEqual([line for line in self.lines() if line[0] == "cpu"], [["cpu"]])   # no GPU
         self.assertTrue((self.out/"done/d.json").exists() and not (self.out/"done/broken.json").exists())
         self.assertEqual(settings.read_json(self.out/"status.json")["failed"].keys(), {"broken"})
+        timing = settings.read_json(self.out/"timing.json")
+        self.assertEqual(set(timing["completed GPU job seconds"]), {"a", "b", "c", "d"})
+        self.assertGreater(timing["last invocation wall seconds"], 0)
         jobs[4] = self.job("broken", ["b"])   # fixed, and everything finished before stays finished
-        self.record.unlink()
+        for p in self.record.iterdir():
+            p.unlink()
         self.assertTrue(run.Scheduler(self.cfg, jobs, ["0"]).run())
         self.assertEqual([line[0] for line in self.lines()], ["broken", "after"])
+        timing = settings.read_json(self.out/"timing.json")
+        self.assertEqual(len(timing["completed GPU job seconds"]), 6)
+        self.assertAlmostEqual(timing["completed GPU job hours including resumed jobs"],
+                               sum(timing["completed GPU job seconds"].values())/3600)
 
     def test_gpu_jobs_wait_for_a_free_gpu(self):
         jobs = [self.job(f"g{k}", seconds=.6) for k in range(4)]

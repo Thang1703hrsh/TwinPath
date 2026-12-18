@@ -33,9 +33,10 @@ import torch
 import torch.nn.functional as F
 from torch.utils.checkpoint import checkpoint
 
-from .config import TWINPATH_ABLATIONS, dense_candidates, load, read_json, read_jsonl, write_json
+from .config import (TWINPATH_ABLATIONS, dense_candidates, focused, load, read_json, read_jsonl, reuse_pilot,
+                     pilot_options, quality, round_checkpoint, write_json)
 from .lm import Updater, device, final_states, free, frozen, head_weight, save, trainable
-from .read import event_map, readings
+from .read import event_map, readings, unread_indices
 from .sample import parts, path_name
 from .text import packs, prompt_ids, tokenizer
 
@@ -45,7 +46,8 @@ def kl(probs, log_q, log_p, legal):
     return (probs*(log_q-log_p).masked_fill(~legal, 0)).sum(-1)
 
 
-def tilted(base, ids, p0, p1, event, stop, size, eos, *, alpha, kd, floor, joint, max_shift=None, stop_anchor=0.):
+def tilted(base, ids, p0, p1, event, stop, size, eos, *, alpha, kd, floor, joint, max_shift=None, stop_anchor=0.,
+           stop_ids=None, stop_column=None):
     """log q for positions with teacher readings. ids, p0 and p1 are the stored events with their probabilities."""
     own = base.exp()
     values = alpha*((p1+floor)/(p0+floor)).log()
@@ -64,14 +66,20 @@ def tilted(base, ids, p0, p1, event, stop, size, eos, *, alpha, kd, floor, joint
         tail = tail.clamp(-max_shift, max_shift)
     # One common tilt preserves the reference odds within the omitted events.
     tilt = tail.expand(-1, size).scatter(1, ids, values)
-    logits = base+tilt[:, event]
+    logits = base+tilt.index_select(1, event)
+    del tilt
     if joint:
         return logits.log_softmax(-1)
-    at_stop = ids == eos
-    if not bool((at_stop.sum(-1) == 1).all()):
-        raise ValueError("Every reading must store the stop event once")
-    t0, t1 = (p.masked_select(at_stop) for p in (p0, p1))
-    stopping = own[:, stop].sum(-1).clamp(0, 1)
+    if stop_column is None:
+        at_stop = ids == eos
+        if not bool((at_stop.sum(-1) == 1).all()):
+            raise ValueError("Every reading must store the stop event once")
+        stop_column = at_stop.long().argmax(-1)
+    if stop_ids is None:
+        stop_ids = stop.nonzero().flatten()
+    t0, t1 = (p.gather(1, stop_column[:, None]).squeeze(1) for p in (p0, p1))
+    stopping = own.index_select(1, stop_ids).sum(-1).clamp(0, 1)
+    del own
     move = alpha*(((t1+floor)/(t0+floor)).log()-((1-t1+floor)/(1-t0+floor)).log())
     if kd:
         move = move+kd*(((t0+floor)/(stopping+floor)).log()-((1-t0+floor)/(1-stopping+floor)).log())
@@ -82,9 +90,21 @@ def tilted(base, ids, p0, p1, event, stop, size, eos, *, alpha, kd, floor, joint
     q_stop = torch.sigmoid(torch.logit(stopping, eps=1e-6)+move)
     # Mix the stop probability only. Keep both conditional token distributions intact.
     q_stop = torch.lerp(q_stop, stopping, stop_anchor).clamp(1e-6, 1-1e-6)
-    go = logits.masked_fill(stop, -torch.inf).log_softmax(-1)+torch.log1p(-q_stop)[:, None]
-    end = base.masked_fill(~stop, -torch.inf).log_softmax(-1)+q_stop.log()[:, None]
-    return torch.where(stop, end, go)
+    go = logits.masked_fill_(stop, -torch.inf).log_softmax(-1)+torch.log1p(-q_stop)[:, None]
+    end = base.index_select(1, stop_ids).log_softmax(-1)+q_stop.log()[:, None]
+    return go.index_copy_(1, stop_ids, end)
+
+
+@torch.no_grad()
+def targets(reference, ref_head, where, ids, p0, p1, maps, options, **stop_info):
+    event, legal, stop, size, eos = maps
+    base = F.linear(reference.float(), ref_head).masked_fill_(~legal, -torch.inf).log_softmax(-1)
+    if not len(where):
+        return base, base
+    aligned = tilted(base.index_select(0, where), ids, p0.float(), p1.float(), event, stop, size, eos,
+                     max_shift=options.get("max_shift"), stop_anchor=options.get("stop_anchor", 0.),
+                     **stop_info, **{k: options[k] for k in ("alpha", "kd", "floor", "joint")})
+    return base, base.index_copy(0, where, aligned)
 
 
 def local_terms(states, reference, tokens, where, ids, p0, p1, reverse, head, ref_head, maps, options):
@@ -93,15 +113,10 @@ def local_terms(states, reference, tokens, where, ids, p0, p1, reverse, head, re
     lowers, KL(student || q) where reverse is set and KL(q || student) elsewhere."""
     event, legal, stop, size, eos = maps
     with torch.no_grad():
-        base = F.linear(reference.float(), ref_head).masked_fill(~legal, -torch.inf).log_softmax(-1)
-        target = base
+        base, target = targets(reference, ref_head, where, ids, p0, p1, maps, options)
         shift = mean_shift = base.new_zeros(len(base))
         if len(where):
             p0, p1 = p0.float(), p1.float()
-            target = base.clone()
-            target[where] = tilted(base[where], ids, p0, p1, event, stop, size, eos,
-                                   max_shift=options.get("max_shift"), stop_anchor=options.get("stop_anchor", 0.),
-                                   **{k: options[k] for k in ("alpha", "kd", "floor", "joint")})
             if options.get("shifts"):
                 d = ((p1+options["floor"])/(p0+options["floor"])).log()
                 taken = event[tokens[where]][:, None] == ids
@@ -124,6 +139,60 @@ def local_terms(states, reference, tokens, where, ids, p0, p1, reverse, head, re
     return gap, prior, drift, logp, before, goal, shift, mean_shift, loss
 
 
+def kl_gradient(current, target, base, reverse, legal):
+    """Return per-token losses, diagnostics and dKL/dlogits for the two directions.
+
+    Forward KL gives p * sum(q) - q. Reverse KL gives p * (log(p/q) - KL(p || q)).
+    Mask the difference before multiplying since illegal tokens have log p = log q = -inf.
+    """
+    drift = kl(base.exp(), base, current, legal)
+    q = target.exp()
+    prior = kl(q, target, base, legal)
+    p = current.exp()
+    ratio = (current-target).masked_fill_(~legal, 0)
+    forward = -(q*ratio).sum(-1)
+    backward = (p*ratio).sum(-1)
+    # Only the temporary probability/ratio buffers are overwritten. The logits and targets stay intact.
+    d_reverse = ratio.sub_(backward[:, None]).mul_(p)
+    d_forward = p.mul_(q.sum(-1, keepdim=True)).sub_(q)
+    gradient = torch.where(reverse[:, None], d_reverse, d_forward)
+    return torch.where(reverse, backward, forward), torch.stack((forward, prior, drift)), gradient
+
+
+class _ChunkedKL(torch.autograd.Function):
+    """First-order gradient of the scalar weighted loss. One pass over both output heads per chunk.
+
+    Accumulate a single head gradient and the small hidden-state gradients. No vocabulary-wide
+    activations survive a chunk. Autograd still handles the transformer and tied input embeddings.
+    """
+
+    @staticmethod
+    def forward(ctx, states, head, weights, chunks, ref_head, maps, options, stop_ids):
+        d_states, d_head = torch.empty_like(states), torch.zeros_like(head)
+        value, diagnostics = head.new_zeros(()), head.new_zeros(3)
+        legal = maps[1]
+        for s, ref, _, where, ids, p0, p1, reverse, column in chunks:
+            base, target = targets(ref, ref_head, where, ids, p0, p1, maps, options,
+                                   stop_ids=stop_ids, stop_column=column)
+            x = states[s].float()
+            current = F.linear(x, head).masked_fill_(~legal, -torch.inf).log_softmax(-1)
+            losses, stats, gradient = kl_gradient(current, target, base, reverse, legal)
+            value.add_((losses*weights[s]).sum())
+            diagnostics.add_(stats.sum(1))
+            gradient.mul_(weights[s, None])
+            d_states[s] = gradient @ head
+            d_head.addmm_(gradient.T, x)
+            del base, target, current, gradient
+        ctx.save_for_backward(d_states, d_head)
+        ctx.mark_non_differentiable(diagnostics)
+        return value, diagnostics
+
+    @staticmethod
+    def backward(ctx, scale, _):
+        d_states, d_head = ctx.saved_tensors
+        return scale*d_states, scale*d_head, None, None, None, None, None, None
+
+
 class Batch:
     """Reads the student, its reference and the stored teacher events for a group of paths."""
 
@@ -133,12 +202,12 @@ class Batch:
         dev = next(model.parameters()).device
         event = events.student_event.to(dev)
         self.maps = event.clamp_min(0), event >= 0, event == events.eos, events.size, events.eos
+        self.stop_ids = (events.student_event == events.eos).nonzero().flatten().to(dev)
         self.head, self.ref_head = head_weight(model), head_weight(reference).float()
         self.dev = dev
 
-    def __call__(self, items):
-        """items: (prompt IDs, path IDs, path number, whether the path is scored with the reverse divergence).
-        Returns the terms of local_terms and each position's item."""
+    def prepare(self, items, fast=False):
+        """Each item contains prompt IDs, path IDs, path number and a reverse-KL flag."""
         sequences = [p+y for p, y, *_ in items]
         lengths = np.asarray([len(y) for _, y, *_ in items])
         offsets = np.concatenate(([0], np.cumsum(lengths)[:-1]))
@@ -147,19 +216,55 @@ class Batch:
         own = final_states(self.model, sequences, owner, columns)
         with torch.no_grad():
             ref = final_states(self.reference, sequences, owner, columns)
-        tokens = torch.as_tensor(np.concatenate([y for _, y, *_ in items]), device=self.dev, dtype=torch.long)
+        tokens = None if fast else torch.as_tensor(np.concatenate([y for _, y, *_ in items]),
+                                                    device=self.dev, dtype=torch.long)
         reverse = torch.as_tensor(np.repeat([r for *_, r in items], lengths), device=self.dev, dtype=torch.bool)
         slices = [(self.starts[i], self.starts[i+1]) for _, _, i, _ in items]
         rows = np.concatenate([np.arange(a, b) for a, b in slices]).astype(np.int64)
         where = np.concatenate([offsets[k]+self.data["t"][a:b] for k, (a, b) in enumerate(slices)]).astype(np.int64)
-        ids, p0, p1 = (torch.from_numpy(self.data[k][rows]).to(self.dev, non_blocking=True) for k in ("ids", "p0", "p1"))
-        ids, where_all = ids.long(), torch.as_tensor(where, device=self.dev)
-        out, total = [], len(tokens)
+        stored = self.data["ids"][rows]
+        if fast:
+            # Validate before transfer. Dynamic CUDA nonzero/masked_select would synchronize each chunk.
+            at_stop = stored == self.maps[-1]
+            if not (at_stop.sum(1) == 1).all():
+                raise ValueError("Every reading must store the stop event once")
+            column = torch.as_tensor(at_stop.argmax(1), device=self.dev, dtype=torch.long)
+        ids = torch.from_numpy(stored).to(self.dev, dtype=torch.long, non_blocking=True)
+        p0 = torch.from_numpy(self.data["p0"][rows]).to(self.dev, non_blocking=True)
+        p1 = p0 if self.data["p0"] is self.data["p1"] else torch.from_numpy(self.data["p1"][rows]).to(
+            self.dev, non_blocking=True)
+        where_all = torch.as_tensor(where, device=self.dev)
+        chunks, total = [], len(owner)
         for start in range(0, total, self.chunk):
             stop = min(start+self.chunk, total)
             a, b = np.searchsorted(where, (start, stop))   # where increases, because paths and positions do
-            args = (own[start:stop], ref[start:stop], tokens[start:stop], where_all[a:b]-start, ids[a:b], p0[a:b],
-                    p1[a:b], reverse[start:stop], self.head, self.ref_head, self.maps, self.options)
+            s = slice(start, stop)
+            chunks.append((s, ref[s], None if fast else tokens[s], where_all[a:b]-start, ids[a:b], p0[a:b],
+                           p1[a:b], reverse[s], column[a:b] if fast else None))
+        return own, owner, chunks
+
+    def train_kl(self, items, positions, answers):
+        """Normalize over the entire optimizer update, even after a micro-batch retry."""
+        if self.options.get("pair") or self.options.get("nll"):
+            raise ValueError("The single-pass implementation requires a pure KL objective")
+        own, owner, chunks = self.prepare(items, fast=True)
+        if self.options.get("equal_answers"):
+            per_answer = np.array([1/(answers*len(y)) for _, y, *_ in items], dtype=np.float32)
+            weights = torch.as_tensor(per_answer[owner], device=self.dev)
+        else:
+            weights = self.head.new_full((len(owner),), 1/positions)
+        value, metrics = _ChunkedKL.apply(own, self.head, weights, chunks, self.ref_head, self.maps,
+                                          self.options, self.stop_ids)
+        stats = dict(zip(("gap", "prior", "drift"), (metrics/positions).tolist(), strict=True))
+        stats["padded tokens"] = len(items)*max(len(p)+len(y) for p, y, *_ in items)
+        return value, stats
+
+    def __call__(self, items):
+        """Return all diagnostic terms and each position's item for the reference implementation."""
+        own, owner, chunks = self.prepare(items)
+        out = []
+        for s, *inputs, _ in chunks:
+            args = (own[s], *inputs, self.head, self.ref_head, self.maps, self.options)
             # The vocabulary-wide tensors of a chunk are recomputed in the backward pass instead of kept.
             out.append(checkpoint(local_terms, *args, use_reentrant=False) if torch.is_grad_enabled()
                        else local_terms(*args))
@@ -227,13 +332,16 @@ def plan(cfg, job):
     """Sets of paths, starting model, options and schedule of one training job."""
     t = cfg.twinpath
     grid = vars(t.grid)
+    pilot = job in grid and reuse_pilot(cfg) and job in dense_candidates(cfg)
     if job in grid:
-        options = {"joint": False, "pair": False} | vars(grid[job])
-        return sets_of(options, 1), cfg.student_sft, options, 0, None
-    chosen = read_json(cfg.out/"select.json")
-    options = {"joint": False, "pair": False}
-    options |= {k: chosen[k] for k in ("alpha", "kd", "lr", "max_shift", "stop_anchor", "divergence", "paths", "pair")
-                if k in chosen}
+        options = {"joint": False, "pair": False} | pilot_options(cfg, job)
+        if not pilot:
+            return sets_of(options, 1), cfg.student_sft, options, 0, None
+    else:
+        chosen = read_json(cfg.out/"select.json")
+        options = {"joint": False, "pair": False}
+        keys = ("alpha", "kd", "lr", "max_shift", "stop_anchor", "divergence", "paths", "pair", "equal_answers")
+        options |= {k: chosen[k] for k in keys if k in chosen}
     if job in TWINPATH_ABLATIONS:
         options |= {"tp_nll": {"paths": "teacher", "nll": True},
                     "tp_joint": {"joint": True}, "tp_pair": {"pair": True}, "tp_offpolicy": {}}[job]
@@ -241,7 +349,7 @@ def plan(cfg, job):
         return sets, cfg.student_sft, options, 0, None
     rounds = t.rounds
     branch = "tp_kd" if job == "tp_kd" or job.startswith("tp_kd_r") else "tp_main"
-    k = rounds if job == branch else int(job.removeprefix(f"{branch}_r"))
+    k = 1 if pilot else rounds if job == branch else int(job.removeprefix(f"{branch}_r"))
     if not 1 <= k <= rounds:
         raise ValueError(f"Invalid round {job}")
     sets = sets_of(options, k)
@@ -249,7 +357,7 @@ def plan(cfg, job):
         options["alpha"] = 0.
         sets = [(f"k{k}" if name.startswith("r") else f"b{k}", reverse) for name, reverse in sets]
     sizes = [(b-a+t.batch-1)//t.batch for a, b in parts(cfg, read_jsonl(cfg.out/"data/train.jsonl"))]
-    start = cfg.student_sft if k == 1 else cfg.out/"models"/f"{branch}_r{k-1}"
+    start = cfg.student_sft if k == 1 else round_checkpoint(cfg, branch, k-1)
     return sets, start, options, sum(sizes[:k-1]), sum(sizes)
 
 
@@ -274,15 +382,23 @@ def load_sets(cfg, sets, tok, matched=False):
         k = sets[0][0][1:]
         for prefix in ("r", "t", "k", "b"):
             file = cfg.out/"paths"/f"{path_name(prefix+k)}.jsonl"
-            available = {row["id"] for row in read_jsonl(file) if len(row["paths"]) == 1}
+            lines = read_jsonl(file)
+            if quality(cfg):
+                if any(len(row["paths"]) != 1 for row in lines) or len({r["id"] for r in lines}) != len(lines):
+                    raise ValueError(f"Expected one answer per unique prompt in {file}")
+                unread = unread_indices(cfg, prefix+k, len(lines))
+                available = {row["id"] for i, row in enumerate(lines) if i not in unread}
+            else:
+                available = {row["id"] for row in lines if len(row["paths"]) == 1}
             groups = {key: value for key, value in groups.items() if key in available}
         if not groups or any(len(items) != 2 for items in groups.values()):
             raise ValueError(f"Round {k} has no valid matched cohort or duplicate prompt IDs")
         groups = dict(sorted(groups.items()))
     if not groups:
         raise ValueError(f"No usable answers in {sets}")
-    joined = {key: np.concatenate([c[key] for c in columns]) for key in ("t", "ids", "p0")}
-    if all(c["p0"] is c["p1"] for c in columns):
+    shared = all(c["p0"] is c["p1"] for c in columns)
+    joined = {key: np.concatenate([c.pop(key) for c in columns]) for key in ("t", "ids", "p0")}
+    if shared:
         joined["p1"] = joined["p0"]
     else:
         joined["p1"] = np.concatenate([c["p1"] for c in columns])
@@ -305,7 +421,7 @@ def main(argv=None):
     tok = tokenizer(cfg.student_sft)
     matched = total is not None and options["paths"] == "twin"
     prompts, data, starts = load_sets(cfg, sets, tok, matched=matched)
-    held, held_data, held_starts = load_sets(cfg, [("cal", False)], tok)
+    fast = focused(cfg)
     dev = device()
     events = event_map(cfg)
     model = trainable(str(start), dev, checkpointing=t.checkpointing)
@@ -336,30 +452,46 @@ def main(argv=None):
                 value = value+pair
             return value, stats
 
-        records.append(updater.update(lambda budget: packs(update, size, budget, width=draws), loss))
+        if fast:
+            # KL is additive over answers. Keep the same update, but pack each answer by its actual length.
+            paths = [x for i in update for x in prompts[i]]
+            groups = lambda budget: packs(paths, lambda x: len(x[0])+len(x[1]), budget)
+            records.append(updater.update(groups, lambda group: batch.train_kl(group, positions, len(paths))))
+        else:
+            records.append(updater.update(lambda budget: packs(update, size, budget, width=draws), loss))
         step = len(records)
         if step % 50 == 0 or step in (10, updates):
             recent = records[-50:]
             mean = {k: sum(r[k] for r in recent)/len(recent) for k in ("gap", "prior", "drift", "pair") if k in recent[0]}
             print(f"{args.job} {step}/{updates} " + " ".join(f"{k} {v:.4f}" for k, v in mean.items())
                   + f" {time.time()-begin:.0f}s", flush=True)
-    held_batch = Batch(model, reference, held_data, held_starts, events, options, t.chunk)
-    unseen = absorbed(held_batch, [x for group in held for x in group], t.tokens)
-    print(f"{args.job} on unseen prompts: {unseen}", flush=True)
-    if args.job == dense_candidates(cfg)[0]:
-        scorer = Batch(model, reference, held_data, held_starts, events, options | {"shifts": True}, t.chunk)
-        write_json(cfg.out/"logs"/"path_scores.json", path_scores(scorer, [x for g in held for x in g], t.tokens))
+    training_seconds = time.time()-begin
+    training_tokens = sum(len(y) for group in prompts for _, y, *_ in group)
+    budget = updater.budget
+    del batch, data, updater
+    unseen = None
+    if not fast:
+        held, held_data, held_starts = load_sets(cfg, [("cal", False)], tok)
+        held_batch = Batch(model, reference, held_data, held_starts, events, options, t.chunk)
+        unseen = absorbed(held_batch, [x for group in held for x in group], t.tokens)
+        print(f"{args.job} on unseen prompts: {unseen}", flush=True)
+        if args.job == dense_candidates(cfg)[0]:
+            scorer = Batch(model, reference, held_data, held_starts, events, options | {"shifts": True}, t.chunk)
+            write_json(cfg.out/"logs"/"path_scores.json", path_scores(scorer, [x for g in held for x in g], t.tokens))
+    # Pilot selection in the focused profiles chooses an actual first round with the full cosine schedule.
+    middle = args.job.startswith(("tp_main_r", "tp_kd_r")) or (reuse_pilot(cfg) and args.job in dense_candidates(cfg))
+    dtype = torch.float32 if middle else torch.bfloat16
     summary = {"job": args.job, "sets": [name for name, _ in sets], "train_seed": cfg.train_seed, "start": str(start),
                "options": options, "prompts": len(prompts), "matched prompts": matched,
-               "training tokens": sum(len(y) for group in prompts for _, y, *_ in group),
+               "precision": str(dtype).removeprefix("torch."), "schedule rounds": t.rounds if total else 1,
+               "schedule updates": total or updates, "offset": offset, "token budget": budget,
+               "training tokens": training_tokens, "training seconds": training_seconds,
+               "response tokens/s": training_tokens/max(training_seconds, 1e-9),
                "updates": len(records), "seconds": time.time()-begin, "unseen": unseen,
                "peak_gb": torch.cuda.max_memory_allocated()/1e9 if torch.cuda.is_available() else None}
-    # A later round starts from this checkpoint, so its weights keep full precision until then.
-    middle = args.job.startswith(("tp_main_r", "tp_kd_r"))
-    save(model, tok, cfg.out/"models"/args.job, dtype=torch.float32 if middle else torch.bfloat16,
-         record=summary | {"records": records})
+    save(model, tok, cfg.out/"models"/args.job, dtype=dtype, record=summary | {"records": records})
     write_json(cfg.out/"logs"/f"{args.job}.summary.json", summary)
-    del model, reference, batch, held_batch, updater
+    del model, reference
     free()
 
 

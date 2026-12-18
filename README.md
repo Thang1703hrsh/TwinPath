@@ -4,58 +4,113 @@ Preference distillation between models with different tokenizers, on two pairs:
 
 | Pair | Teacher | Student |
 |---|---|---|
-| `7b1b` | Qwen2.5-7B | Llama-3.2-1B |
-| `14b8b` | Qwen2.5-14B | Llama-3.1-8B |
+| `7b1b` | Qwen2.5-7B-Instruct | Llama-3.2-1B |
+| `14b8b` | Qwen2.5-14B-Instruct | Llama-3.1-8B |
 
-Each pair has three candidates. **TwinPath (dense)** learns on answers of the student and of the teacher, **TwinPath (spans)** uses labeled pairs, and **TwinPath (dense, then spans)** does one after the other. The runner selects a candidate for each pair on development data. The full study also trains [CTPD](https://github.com/dinhtruongng/CTPD) (AAAI 2026), its Table 2 variants and matched baselines. A [light run](#light-run) of `7b1b` has been measured. The full study has not.
+Each pair has three candidates. **TwinPath (dense)** learns on answers of the student and of the teacher, **TwinPath (spans)** uses labeled pairs, and **TwinPath (dense, then spans)** does one after the other. The runner selects a candidate for each pair on development data and compares it with [CTPD](https://github.com/dinhtruongng/CTPD) (AAAI 2026), DPO and a matched distillation control. A [light run](#light-run) of `7b1b` has been measured. The full runs have not.
+
+A run uses the [`quality` profile](#profiles) and one training seed, 0, the global seed of the CTPD paper, unless told otherwise.
 
 ## Run it
 
-The target is Linux with Python 3.12, NVIDIA driver 570 or newer and 128 GB of RAM per server, on one server with one or two H200 GPUs or on [two servers](#two-servers) with one H200 each. Reserve space for the model cache, student checkpoints and intermediate files. Each repeat keeps a separate set of checkpoints. Peak disk use and runtime for this revision are unmeasured.
+The target is one Linux server with two H200 GPUs, Python 3.12, NVIDIA driver 570 or newer and 128 GB of RAM. [Two servers](#two-servers) with one H200 each also work. Reserve space for the model cache, the checkpoints and intermediate files. For `14b8b`, each of the six FP32 pilot checkpoints takes about 32 GB. Peak disk use and runtime are unmeasured.
 
-Use this working copy on the server. Start with a fresh `TWINPATH_RUNS` directory for this revision. The scheduler reuses completed jobs by name and does not detect changes to the code, settings or model weights.
+Start with a fresh `TWINPATH_RUNS` directory for this revision. The scheduler reuses completed jobs by name and does not detect changes to the code, settings or model weights.
 
 ```bash
 cd TwinPath-2node
 python3.12 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
-export TWINPATH_RUNS="$PWD/runs/matched-study"
+export TWINPATH_RUNS="$PWD/runs/quality"
 CUDA_VISIBLE_DEVICES="" python -m unittest discover -s tests -t .
-python run.py --pair smoke
-python run.py --pair light --dev-only
+python run.py --pair smoke --gpus 0,1               # every stage on a few rows, to check the installation
+python run.py --pair all --gpus 0,1 --dev-only      # train both pairs and choose on development data
+# Inspect select_final.json of each pair and freeze the comparison before reading any test result.
+python run.py --pair all --gpus 0,1                 # benchmarks, test judgments and the report
 ```
 
-Inspect `$TWINPATH_RUNS/light/select_final.json`. The fields `diagnostics`, `controls` and `table` show teacher and student comparisons, selected baseline rates, and the reasons each candidate passed or failed. Running `python run.py --pair light` in the same environment resumes with the two benchmarks and test comparisons. The light study skips the student reverse adapter and student score passes used only by the extra ablations.
+`--pair all` runs `7b1b`, then `14b8b`. `--pair 7b1b` or `--pair 14b8b` runs one pair. Run the commands inside tmux or screen, because stopping `run.py` stops its jobs. Each job uses one GPU, and the two GPUs run independent jobs side by side. One GPU can be idle when only one job is ready. The training batch size stays at 16 prompts. A pair has 112 jobs, 104 of them on a GPU.
 
-For the full pairs, use the same two stages with the appropriate pair name.
+The outputs of `7b1b` go to `$TWINPATH_RUNS/7b1b-quality/` and its report to `results/7b1b-quality/`. Keep the same run directory, profile and seed to resume.
 
-```bash
-python run.py --pair 7b1b --dev-only
-python run.py --pair 14b8b --dev-only
-```
+- `--dense-only` stops after the dense pilots, `tp_main` and the matched KD control `tp_kd`. `select.json` holds the pilot choice. Nothing is compared with CTPD yet.
+- `--dev-only` adds labeled training, the tuned baselines and `select_final.json`. Check the chosen model, completion, length, very short answers and the `tp_main vs tp_kd` diagnostic. `chosen` is null when every candidate fails at least one guard. The full run still evaluates all three candidates.
+- The full command first checks the starting models on the six paper tasks. After a `--dev-only` run it can only enforce that check before evaluation. If the check stops the run, `--skip-check` continues and still reports the scores of the starting models.
+- After the full comparison, check `head_to_head.csv`, `label_agreement.csv`, `dev_labels.csv` and `differences.csv` in the results folder. The pilot test questions informed the design. Use independent prompts for a confirmatory preference claim.
+- `timing.json` records the scheduler wall time of the latest invocation and the durations of successful GPU jobs, including resumed ones. It excludes model downloads, failed attempts and idle time between jobs. Dense `logs/*.summary.json` files also give training response tokens per second, peak allocated GPU memory and the final micro-batch token budget.
 
-`--dev-only` trains the candidates and the matched KD control, tunes the baselines and stops before benchmark or test evaluation. Inspect `$TWINPATH_RUNS/<pair>/select_final.json` and freeze the evaluation plan before running the full comparison. Use the same run directory to resume. The commands below skip the threshold on the paper's starting models and still report their benchmark scores.
-
-```bash
-python run.py --pair 7b1b --skip-check
-python run.py --pair 14b8b --skip-check
-```
-
-`--pair all` runs both pairs sequentially. `--train-seed 1` or `--train-seed 2` repeats training with independent initialization of the adapters, training order and training draws. The evaluation seed and data splits stay fixed. Seed 0 uses the pair name and the other runs use names such as `7b1b-seed1` under both `TWINPATH_RUNS` and `results/`. Each report describes one training run.
-
-Jobs run side by side on all GPUs, one GPU per job, including the GPUs of a `--worker` server.
+Other things to know:
 
 - **Interrupted runs continue.** Run the same command again: finished jobs are skipped.
-- **Progress.** Job logs are in `$TWINPATH_RUNS/<pair>/logs`, and `$TWINPATH_RUNS/<pair>/status.json` lists running, finished and failed jobs.
+- **Progress.** Job logs are in `$TWINPATH_RUNS/<run>/logs`, and `$TWINPATH_RUNS/<run>/status.json` lists running, finished and failed jobs.
 - **A failed job** stops only the jobs that need it. Fix the cause and run the command again.
 - **Plan and reruns.** `--dry-run` prints the job graph. `--redo dpo,eval_dpo` runs the named jobs again. Include every downstream job whose inputs changed.
 - **Locations.** Set `TWINPATH_RUNS` to keep checkpoints on another disk, and `HF_HOME` for the model cache.
+- **Seeds.** `--train-seed 1` repeats training with independent initialization of the adapters, training order and training draws, and writes to `7b1b-seed1-quality`. The evaluation seed and data splits stay fixed. Each report describes one training run.
 
-The smoke test (before the teacher's path was added) and most jobs of the light run have completed on L40S and H100 GPUs. The 14B → 8B pair has never been run. Run the smoke test first.
+The smoke test (before the teacher's path was added) and most jobs of the light run have completed on L40S and H100 GPUs. The 14B → 8B pair and the `quality` profile have never been run. Run the smoke test first.
+
+Run the optional offline CUDA check on a free GPU before the first launch. It uses synthetic inputs and compares the checkpointed calculation with the single-pass gradients. It reports median latency, peak memory and relative errors. It does not load a transformer, generate text or predict full training time.
+
+```bash
+CUDA_VISIBLE_DEVICES=0 python -m twinpath.bench_kl --pair 7b1b
+CUDA_VISIBLE_DEVICES=1 python -m twinpath.bench_kl --pair 14b8b
+```
+
+## Profiles
+
+`--profile` picks how much of the study runs. Pick it before evaluating test answers. Switching profiles starts a separate run, and the run names of `fast`, `balanced` and `quality` end with the profile. Direct calls to individual Python modules read `TWINPATH_PROFILE`, which the scheduler passes to its jobs.
+
+| Profile | Purpose | Dense training jobs per pair | Benchmark model runs per pair |
+|---|---|---:|---:|
+| `quality` (default) | Six pilots, calibrated preference transfer and checks against KD and labels | 13 | 12 |
+| `balanced` | Primary comparison plus an equal-answer pilot | 10 | 12 |
+| `fast` | Primary comparison, two pilot settings | 9 | 12 |
+| `study` | Original selection schedule, every CTPD variant of Tables 2 and 3, and the TwinPath ablations | 20 | 30 |
+
+The three focused profiles use the full training split and four rounds. They keep the tuned DPO, DPO + NLL, CTPD and CTPD + NLL controls, matched KD, all three final TwinPath candidates, teacher comparisons, the six paper tasks, IFEval and held-out labels. They omit TIS-DPO, secondary CTPD variants, auxiliary ablations and post-training KL on calibration paths. Calibration rows remain separate.
+
+### Quality
+
+`quality` trains six first-round pilots: `tp_twin`, `tp_twin_stop` and `tp_twin_balanced` of the other profiles, and three more. The three additional pilots use identical first-round answers, readable positions, shared event sets and optimization settings. They keep the SFT student's stopping probability in the target, subject to the numerical clamp. The trained model can still learn different lengths. A prompt with an unreadable path in either branch is excluded from both branches.
+
+| Pilot | Preference weight α | Content target |
+|---|---:|---|
+| `tp_pre` | 0 | Teacher before DPO |
+| `tp_calibrated` | 0.25, 0.5 or 0.75 | Geometric interpolation of the two smoothed targets |
+| `tp_post` | 1 | Teacher after DPO |
+
+All three see samples from the adapted teacher. Compare them in `select.json` under `fixed paths` to isolate the first-round target change. Matched KD uses the original teacher for both generation and event selection. If `tp_pre` wins, gains over KD can still come from samples or event selection. Only the selected pilot continues through all rounds.
+
+The CPU calibration job reuses cached teacher log probabilities. For each complete untied calibration pair, let M be the chosen minus rejected sequence log probability and L the token count difference. For a fixed α the pair logit is `b1 M_pre + b2 L + α β_teacher (M_post − M_pre)`. Five-fold cross-validation estimates log loss, using training-fold RMS scaling on M_pre and L, no intercept, and a ridge penalty of 0.0005 times the squared coefficient norm. The best interior α trains alongside both endpoints. Below 30 usable pairs the intermediate pilot uses 0.5. Inspect `calibration.json` for counts and losses. This is a proxy for how much of the teacher's shift to transfer. The student still has to win on development prompts.
+
+Final selection adds KD as a generation opponent. On complete untied development pairs, each increase in chosen versus rejected log odds relative to SFT earns one point and ties earn half. With at least 30 pairs, a candidate must achieve agreement of at least `0.5 − 1/√n` and trail KD by at most `0.02 + 2 × paired standard error`. These are screening heuristics. Check `select_final.json` for paired gaps against all tuned baselines and the eligibility of each candidate. `dev_labels.csv` summarizes these checks in the full report. Use fresh prompts and multiple training seeds to assess generalization.
+
+### What the optimized training path changes
+
+1. Two-path pilots use the matched prompt intersection, first-round shuffle, full cosine schedule and FP32 intermediate weights. The winner supplies the checkpoint for sampling and training round two. Earlier pilots used a short cosine schedule and a different cohort, so the winner can change.
+2. Both branches reuse the first student rollout and the original teacher's forward pass. KD chooses its own top events from the original teacher alone. Later rollouts remain branch-specific.
+3. The dense trainer packs individual answers by length within each optimizer update. It computes each chunk's reference and student output projections once, immediately accumulating the KL gradients for the head and hidden states. Autograd handles the transformer and any tied input embedding. The output layer stays in FP32 with the existing TF32 setting. Numerical order can differ across batches and devices.
+4. Two jobs generate independent sets of model answers. The reward model receives the original order and batching. Test label scoring runs independently.
+
+In `balanced` and `quality`, `tp_twin_balanced` keeps the 50% SFT stop anchor. For a batch with $B$ prompts and two answers per prompt, its loss is
+
+$$L = \frac{1}{2B}\sum_{i=1}^B\sum_{a\in\{s,t\}} \frac{1}{|y_{ia}|}\sum_{j=1}^{|y_{ia}|} D_{iaj}.$$
+
+Here $D$ is reverse KL on student answers and forward KL on teacher answers. The other pilots divide the sum by the total number of answer tokens. Equal weighting limits the influence of long answers and can overweight short ones. The new setting competes on development prompts. The same normalization follows the winner into matched KD. This is an experimental quality change. It adds one pilot and an extra FP32 checkpoint.
+
+### Full study
+
+`--profile study` runs every table, ablation and diagnostic of the original study, with about one and a half times the dense training jobs and two and a half times the benchmark runs of `quality`. Its run names have no profile suffix.
+
+```bash
+python run.py --pair all --gpus 0,1 --profile study --dev-only
+python run.py --pair all --gpus 0,1 --profile study
+```
 
 ## Two servers
 
-The study also runs on two servers with one H200 each. Every job still uses one GPU, so the jobs and their settings are the same as on one server with two GPUs. Server A coordinates. It holds the job graph, logs, markers and all results, runs the CPU jobs, and starts GPU jobs on server B over ssh.
+The study also runs on two servers with one H200 each. Every job still uses one GPU, so the jobs and their settings are the same as on one server with two GPUs. The profile and training seed of A reach the jobs on B. Server A coordinates. It holds the job graph, logs, markers and all results, runs the CPU jobs, and starts GPU jobs on server B over ssh.
 
 Prepare both servers:
 
@@ -67,9 +122,8 @@ Prepare both servers:
 # On server A, inside tmux or screen. Stopping this command stops the jobs on both servers.
 export TWINPATH_RUNS=/data/twinpath-runs
 python run.py --pair smoke --worker gpu-b
-python run.py --pair light --dev-only --worker gpu-b
-python run.py --pair 7b1b --dev-only --worker gpu-b
-python run.py --pair 14b8b --dev-only --worker gpu-b
+python run.py --pair all --dev-only --worker gpu-b
+python run.py --pair all --worker gpu-b
 ```
 
 `gpu-b` is the ssh name of server B, such as `me@10.0.0.2`. Append `:0` to choose its GPU. Use the same `--worker` to resume a run. Without it, the remaining jobs run on A alone. The models and datasets are downloaded on both servers before the first job.
@@ -86,18 +140,20 @@ python run.py --pair 14b8b --dev-only --worker gpu-b
 `--hub NAME` uploads checkpoints and results to the Hugging Face user or organization `NAME` while the study runs. Each checkpoint is uploaded as soon as its job finishes, so it survives the loss of a server. Log in once on the coordinating server with a token that can write: `huggingface-cli login`. Server B needs no token for uploads. `run.py` checks the login and the namespace before the first job.
 
 ```bash
-python run.py --pair all --dev-only --worker gpu-b --hub NAME
-python run.py --pair all --skip-check --worker gpu-b --hub NAME
+python run.py --pair all --gpus 0,1 --dev-only --hub NAME
+python run.py --pair all --gpus 0,1 --hub NAME
 ```
+
+On two servers, add `--worker gpu-b` to both commands.
 
 | `--hub-models` | Uploaded checkpoints | Size per run, `7b1b` / `14b8b` |
 |---|---|---|
 | `twinpath` | `tp_main`, `tp_span`, `tp_full`, `tp_kd` and the teacher's DPO adapter `teacher_pos` | about 10 GB / 65 GB |
-| `final` (default) | those, and `dpo`, `dpo_nll`, `ctpd_origin`, `ctpd_nll` at the learning rate chosen on dev, and `tisdpo` | about 25 GB / 145 GB |
-| `all` | every trained checkpoint except those between rounds | about 80 GB / 500 GB |
+| `final` (default) | those, and `dpo`, `dpo_nll`, `ctpd_origin`, `ctpd_nll` at the learning rate chosen on dev, and `tisdpo` in the `study` profile | about 20 GB / 130 GB |
+| `all` | every trained checkpoint except those between rounds, including the six FP32 pilots of `quality` | about 60 GB / 390 GB |
 
-- **Names.** One model repository per checkpoint, named after the pair and the run: `NAME/Llama-3.2-1B-twinpath-7b1b-tp_main`, `NAME/Llama-3.1-8B-twinpath-14b8b-dpo_lr2`, or `NAME/Qwen2.5-7B-Instruct-twinpath-7b1b-teacher_pos` for the LoRA adapter. Student names start with Llama, as the Llama licences ask of derived models. A repeat with `--train-seed 42` adds `-seed42` after the pair. Each repository gets a model card with the pair, the seed, the starting model and its revision, and `training.json`.
-- **Results.** The dataset repository `NAME/twinpath-<run>-results` receives the report and tables of `results/<run>/`, the development choices, the reward judgments and answers, the benchmark scores, the training summaries, the settings and the time of each job. Data files, paths, logs and server names are not uploaded. It is uploaded after `select_final` in a `--dev-only` run and again after `analysis`.
+- **Names.** One model repository per checkpoint, named after the pair and the run: `NAME/Llama-3.2-1B-twinpath-7b1b-quality-tp_main`, `NAME/Llama-3.1-8B-twinpath-14b8b-quality-dpo_lr2`, or `NAME/Qwen2.5-7B-Instruct-twinpath-7b1b-quality-teacher_pos` for the LoRA adapter. Student names start with Llama, as the Llama licences ask of derived models. A repeat with `--train-seed 42` adds `-seed42` after the pair, and the `study` profile has no profile suffix. Each repository gets a model card with the pair, the seed, the starting model and its revision, and `training.json`.
+- **Results.** The dataset repository `NAME/twinpath-<run>-results` receives the report and tables of `results/<run>/`, the development choices, the calibration of `quality`, the reward judgments and answers, the benchmark scores, the training summaries, the settings with the profile, and the time of each job. Data files, paths, logs and server names are not uploaded. It is uploaded after `select_final` in a `--dev-only` run and again after `analysis`.
 - **Privacy.** New repositories are private. `--hub-public` creates them public. The visibility of an existing repository does not change.
 - **Scheduling.** Uploads run on the coordinating server, one at a time, beside the CPU jobs, and no job waits for them. A failed upload is reported like a failed job. Run the same command again to retry it.
 - **Repeats.** An upload is one commit, so an interrupted upload leaves the repository unchanged. Uploading again replaces the files. After `--redo tp_main`, also redo `hub_tp_main`.
@@ -145,6 +201,8 @@ Qwen2.5-7B → Llama-3.2-1B on 7,303 training prompts (`configs/light.json`), 20
 | TwinPath (spans) (`tp_span`) | teacher-weighted DPO with a frozen student reference and chosen likelihood | Table 1 |
 | TwinPath ablation | α 1 and 3 with and without knowledge distillation, bounded shifts with lower learning rate, single paths, both paths, plain likelihood of the teacher's answers (`tp_nll`), joint normalization, pair loss, training on the chosen answers | TwinPath ablation |
 
+TIS-DPO, the Table 2 and 3 variants of CTPD and the TwinPath ablations run only in the `study` profile. `quality` adds the pilots and checks of [Quality](#quality).
+
 The students start from supervised fine-tuning (SFT) checkpoints. The labeled runs use full fine-tuning for one epoch, batch size 16 and a cosine schedule with 5% warmup. The data comes from [UltraFeedback](https://huggingface.co/datasets/HuggingFaceH4/ultrafeedback_binarized). Cleaning excludes prompts flagged in the benchmark overlap file. Preference training on labeled pairs skips score ties.
 
 The six benchmarks are HellaSwag (10-shot), ARC (25), MMLU (5), TruthfulQA MC2 (0), Winogrande (5) and GSM8K (5), with lm-eval and vLLM. The study adds IFEval, [Skywork-Reward-V2](https://huggingface.co/Skywork/Skywork-Reward-V2-Llama-3.1-8B) and an evaluation against the original preference labels. The first 800 cleaned, shuffled held-out prompts are for calibration, the next 600 for development, and the remainder for testing. Consult `data/info.json` for actual counts. The smoke test uses smaller splits.
@@ -180,7 +238,7 @@ Scores of these models next to the paper's rows, measured on 2026-12-15 with `tw
 
 The unsloth models serve as base-model comparisons. Both students start preference training from the listed SFT checkpoints. CTPD uses two adapters trained here from each Qwen Instruct teacher, one with the original preference labels and one with reversed labels.
 
-By default, a full run checks the starting models against the paper before training. It stops if any starting model falls more than one standard error below its paper average. The commands above keep the configured checkpoints fixed and bypass this check.
+By default, a full run checks the starting models against the paper before training. It stops if any starting model falls more than one standard error below its paper average. `--skip-check` bypasses this check and still reports the scores of the starting models.
 
 ## TwinPath
 
@@ -205,7 +263,7 @@ $$q(v) \propto P(v)\,\exp\big(\alpha\, d(w(v)) + k\,(\log T^0(w(v)) - \log P(w(v
 
 where $P$ is the SFT student and $w(v)$ the shared event containing token $v$ (`twinpath/events.py`). This formula describes the tilt before smoothing and separating the stop decision. The cache stores up to 128 events per position, including the stop event and the student's sampled event. For $k=0$ the unlisted events have zero tilt. With knowledge distillation, their aggregate mass is estimated from the remaining probabilities of both teachers and the reference. The student reference determines their relative odds. The stop decision uses its own log odds update, which limits the influence of large shifts among continuing tokens.
 
-Two settings compete on the same first-round samples at `1e-5`. `tp_twin` uses the original two paths. `tp_twin_stop` averages its stopping probability with the frozen SFT student's stopping probability, preserving the relative probabilities among continuing tokens and among stop tokens. The 50% weight is an experimental choice. The other grid settings serve as single-path ablations in the full study.
+Every profile includes two settings on the same first-round samples at `1e-5`. `tp_twin` uses the original two paths. `tp_twin_stop` averages its stopping probability with the frozen SFT student's stopping probability, preserving the relative probabilities among continuing tokens and among stop tokens. The 50% weight is an experimental choice. The full study also includes single-path ablations.
 
 With α = k = 1, the teacher terms in the tilt cancel algebraically to a target based on the post-DPO teacher. To measure the contribution of teacher DPO, `tp_kd` uses the pre-DPO teacher for both sampling and the complete top-k calculation. Both branches share the initial student rollout. From round two each samples its own previous checkpoint. Both train on the intersection of usable prompt IDs with the same update schedule. Answer lengths and training token counts may differ. This comparison measures the combined effect of DPO on the teacher's samples and distributions. It cannot isolate the effect of the probability shift alone.
 
@@ -213,7 +271,7 @@ With α = k = 1, the teacher terms in the tilt cancel algebraically to a target 
 
 1. Each comparison records ordinary wins, wins adjusted for character length and wins with completion taking priority. The last metric awards a completed answer the win over a capped answer. Otherwise it uses the reward. Ranking uses the lowest of the three rates. Relative to SFT, median length must be between 0.5× and 2×, completion may fall by at most five percentage points, and the share of answers up to five tokens may rise by at most five points.
 2. `select.json` selects a two-path pilot against SFT. Each baseline family (DPO, DPO + NLL, CTPD, CTPD + NLL) also competes against SFT at `1e-6` and `5e-6`. If both trials in a family fail the checks, the best score is retained with a flag. TIS-DPO uses matched forward and reverse scorers at the first rate.
-3. `select_final.json` ranks `tp_main`, `tp_span` and `tp_full` by their worst development result against SFT and the four tuned baselines. `chosen` is null when no candidate passes. Otherwise the checkpoint is `models/<chosen>`. `ahead of all controls on dev` describes those five opponents. The separate `tp_main vs tp_kd` diagnostic tests the contribution of teacher DPO.
+3. `select_final.json` ranks `tp_main`, `tp_span` and `tp_full` by their worst development result against SFT and the four tuned baselines. The `quality` profile adds matched KD as a sixth opponent and applies the label checks above. `chosen` is null when no candidate passes. Otherwise the checkpoint is `models/<chosen>`. `ahead of all controls on dev` covers every generation opponent used in ranking. The separate `tp_main vs tp_kd` diagnostic tests the combined contribution of teacher DPO.
 4. `results/<pair>/report.md` shows all candidates. `controls.csv` records each trial. `head_to_head.csv` includes direct teacher and student comparisons, `label_agreement.csv` compares gains in preferred-answer log odds against CTPD and KD, and `differences.csv` gives paired benchmark differences. The reward model is shared between development and test. The six-task average is available only for runs with all six tasks.
 
 Report all training seeds, completion rates, answer lengths and training costs. A development lead alone is insufficient evidence of an improvement over CTPD. Check the held-out comparison, the two controls with chosen supervision and the paired benchmark intervals before drawing conclusions.
@@ -231,4 +289,4 @@ Intervals in a report describe variation over benchmark questions or preference 
 
 ## Layout
 
-`run.py` holds the job graph and the scheduler, which also starts jobs on other servers through `twinpath/remote.py` and uploads to the Hugging Face Hub through `twinpath/hub.py`. Each file in `twinpath/` is one stage and explains its method at the top: `data`, `score`, `weights`, `prefs` (DPO, TIS-DPO, CTPD), `sample`, `read`, `dense` (TwinPath), `judge`, `choose`, `evaluate`, `analysis`. Settings are in `configs/`.
+`run.py` holds the job graph and the scheduler, which also starts jobs on other servers through `twinpath/remote.py` and uploads to the Hugging Face Hub through `twinpath/hub.py`. Each file in `twinpath/` is one stage and explains its method at the top: `data`, `score`, `weights`, `prefs` (DPO, TIS-DPO, CTPD), `sample`, `read`, `calibrate`, `dense` (TwinPath), `judge`, `choose`, `evaluate`, `analysis`. Settings are in `configs/`.

@@ -18,7 +18,8 @@ import math
 
 import numpy as np
 
-from .config import CONTROLS, ROOT, TWINPATH_ABLATIONS, TWINPATH_CANDIDATES, load, read_json
+from .config import (CONTROLS, ROOT, TWINPATH_ABLATIONS, TWINPATH_CANDIDATES, dense_candidates,
+                     focused, load, quality, read_json)
 from .evaluate import summary
 from .judge import compare, lengths
 from .paper import NAMES, TABLE1, TABLE2, TABLE3, TASKS, row
@@ -101,6 +102,8 @@ def contrasts(cfg):
     pairs = [(candidate, m) for candidate in TWINPATH_CANDIDATES
              for m in ("sft", "dpo", "dpo_nll", "tisdpo", "ctpd_origin", "ctpd_nll")]
     pairs += [("tp_span", "tp_main"), ("tp_full", "tp_main"), ("tp_main", "tp_kd"), ("teacher_dpo", "teacher")]
+    if quality(cfg):
+        pairs += [("tp_span", "tp_kd"), ("tp_full", "tp_kd")]
     pairs += [("ctpd_origin", m) for m in ("sft", "tisdpo")]
     pairs += [(f"ctpd_{v}", "ctpd_origin") for v in ("average", "random", "student_est", "teacher_student", "student_ref")]
     pairs += [(m, chosen) for m in (*TWINPATH_ABLATIONS, "tp_main")]
@@ -272,6 +275,10 @@ def main(argv=None):
                 "Percentages. The CTPD paper used other teacher and SFT checkpoints, so compare rows within this "
                 f"repository first. Training seed {cfg.train_seed}. The intervals reflect variation across questions "
                 "within this run. Repeated training runs are needed to measure variation across seeds."]
+    if focused(cfg):
+        sections.append(f"The **{cfg.profile}** profile keeps the main comparison and omits TIS-DPO, "
+                        "auxiliary ablations and dense calibration passes. The selected pilot continues as "
+                        "round one of dense training. All selection scores come from development prompts.")
 
     def table(name, title, entries, text):
         rows = scores(entries)
@@ -298,6 +305,20 @@ def main(argv=None):
             sections.append(f"Development, {key} — raw win {100*stats['win']:.2f}%, equal length "
                             f"{100*stats['win at equal length']:.2f}%, completion first "
                             f"{100*stats['win completion first']:.2f}%.")
+        if quality(cfg):
+            checks = []
+            for name, line in final["table"].items():
+                entry = line["labels"]
+                values = [entry["agreement"], *(entry["vs"][m]["gap"] for m in ("tp_kd", "ctpd_origin", "ctpd_nll"))]
+                checks.append([LABELS[name], entry["pairs"], *["–" if v is None else f"{100*v:.2f}" for v in values],
+                               entry["passes"] if entry["active"] else "inactive"])
+            columns = ["Candidate", "Pairs", "Agreement (%)", "vs KD (pp)", "vs CTPD (pp)", "vs CTPD + NLL (pp)",
+                       "Label check"]
+            write_csv(folder/"dev_labels.csv", columns, checks)
+            sections.extend(["## Preference checks on development pairs",
+                             "Agreement credits increases in chosen over rejected log odds relative to SFT. "
+                             "The check screens for regressions against chance and KD on at least 30 pairs. "
+                             "Generation scores also include KD as an opponent.", markdown(columns, checks)])
         if best:
             score = final["table"][best]["score"]
             sections.append(f"Development selected **{LABELS[best]}**. Its lowest development win rate "
@@ -309,6 +330,8 @@ def main(argv=None):
                             "All test rows below are diagnostic.")
     main_rows = ["teacher", "teacher_dpo", "base", "sft", "dpo", "dpo_nll", "tisdpo", "ctpd_origin",
                  "ctpd_nll", *TWINPATH_CANDIDATES, "tp_kd"]
+    if focused(cfg):
+        main_rows.remove("tisdpo")
     table("table1", "Main comparison (Table 1 of the CTPD paper)",
           [(LABELS[n], ours[n], paper.get(theirs.get(n))) for n in main_rows],
           "TwinPath denotes the dense model. TwinPath (spans) uses labeled pairs. The two controls with chosen "
@@ -317,19 +340,28 @@ def main(argv=None):
     variants = {"Origin": "ctpd_origin", "Random": "ctpd_random", "Average": "ctpd_average",
                 "Student est.": "ctpd_student_est", "Teacher-student est.": "ctpd_teacher_student"}
     second = [(label, ours[name], row(TABLE2[label]) if cfg.paper == "14b8b" else None) for label, name in variants.items()]
-    table("table2", "Importance weight estimation (Table 2 of the CTPD paper)", second,
-          "The paper reports this table for Qwen2.5-14B → Llama-3.1-8B only.")
+    if not focused(cfg):
+        table("table2", "Importance weight estimation (Table 2 of the CTPD paper)", second,
+              "The paper reports this table for Qwen2.5-14B → Llama-3.1-8B only.")
     third = [("Teacher reference (origin)", ours["ctpd_origin"]), ("Student reference", ours["ctpd_student_ref"])]
-    table("table3", "Reference model (Table 3 of the CTPD paper)",
-          [(label, values, row(TABLE3[label]) if cfg.paper == "14b8b" else None) for label, values in third],
-          "The student-reference row uses the same span weights and the first learning rate. "
-          "The origin row uses the development-selected rate shown in the control table.")
+    if not focused(cfg):
+        table("table3", "Reference model (Table 3 of the CTPD paper)",
+              [(label, values, row(TABLE3[label]) if cfg.paper == "14b8b" else None) for label, values in third],
+              "The student-reference row uses the same span weights and the first learning rate. "
+              "The origin row uses the development-selected rate shown in the control table.")
 
     selection = read_json(cfg.out/"select.json") if (cfg.out/"select.json").exists() else None
     names = [*grid, *TWINPATH_ABLATIONS, "tp_main", "tp_kd"]
-    labels = {g: f"α = {v.alpha:g}, KD = {v.kd:g}, lr = {getattr(v, 'lr', cfg.twinpath.lr):g}"
+    if focused(cfg):
+        names = [*dense_candidates(cfg), "tp_main", "tp_kd"]
+    calibration = read_json(cfg.out/"calibration.json") if (cfg.out/"calibration.json").exists() else {}
+    def alpha_text(v):
+        return f"{v.alpha:g}" if v.alpha is not None else str(calibration.get("alpha", "pending"))
+
+    labels = {g: f"α = {alpha_text(v)}, KD = {v.kd:g}, lr = {getattr(v, 'lr', cfg.twinpath.lr):g}"
               + (f", cap = {v.max_shift:g}" if hasattr(v, "max_shift") else "")
               + (f", SFT stop weight = {v.stop_anchor:g}" if hasattr(v, "stop_anchor") else "")
+              + (", equal answer weights" if getattr(v, "equal_answers", False) else "")
               + (", reverse KL" if getattr(v, "divergence", "") == "reverse" else "")
               + {"student": "", "teacher": ", teacher's path", "twin": ", both paths"}[getattr(v, "paths", "student")]
               for g, v in grid.items()}
@@ -344,11 +376,20 @@ def main(argv=None):
              f"{dev[n]['length ratio']:.2f}" if n in dev else "–"] for n in names]
     twin_header = [*header, "Dev win at equal length", "Dev length / SFT"]
     write_csv(folder/"twinpath.csv", twin_header, rows)
-    sections.extend(["## TwinPath ablation",
+    sections.extend(["## TwinPath selection" if focused(cfg) else "## TwinPath ablation",
                      "Only two-path pilots enter dense selection. The last two rows compare teachers after and before "
-                     "DPO across the same rounds. The teacher supplies both paths' targets and generates its own "
-                     "answers. This comparison measures the combined effect of changing the teacher.",
+                     "DPO for sampling over the same rounds. The selected alpha controls how much the target also "
+                     "changes. With alpha zero the adapted teacher still affects sampling and event selection.",
                      markdown(twin_header, rows)])
+    if selection and "fixed paths" in selection:
+        cal = selection["calibration"]
+        sections.extend(["## Teacher shift on fixed first-round paths",
+                         f"Intermediate α = {cal['alpha']:g} from {cal['pairs']} complete calibration pairs "
+                         f"({cal['reason']}). All three pilots share sampled answers, events and SFT stopping targets. "
+                         "The pre pilot still sees answers from the adapted teacher.",
+                         markdown(["Development comparison", "Raw win (%)", "Equal length (%)", "Completion first (%)"],
+                                  [[key, *(f"{100*v[m]:.2f}" for m in selection["metrics"])]
+                                   for key, v in selection["fixed paths"].items()])])
 
     pairs, chosen = contrasts(cfg)
     lines, gains = [], {}
@@ -389,6 +430,8 @@ def main(argv=None):
     direct = []
     comparisons = [(candidate, opponent) for candidate in TWINPATH_CANDIDATES for opponent in CONTROLS]
     comparisons += [("tp_main", "tp_kd"), ("teacher_dpo", "teacher"), ("tp_full", "tp_main")]
+    if quality(cfg):
+        comparisons += [("tp_span", "tp_kd"), ("tp_full", "tp_kd")]
     for candidate, opponent in comparisons:
         if candidate not in files or opponent not in files:
             continue
@@ -438,7 +481,8 @@ def main(argv=None):
         if "span" in s:
             diagnostics.append(["Span weights different from one", f"{100*s['span']['changed token fraction']:.1f}%"])
         tokens = f"{s['training tokens']:,} response tokens, " if "training tokens" in s else ""
-        diagnostics.append([f"Training {s['job']}", f"{s['updates']} updates, {tokens}{s['seconds']/3600:.2f} h, "
+        speed = f"{s['response tokens/s']:.0f} response tokens/s, " if "response tokens/s" in s else ""
+        diagnostics.append([f"Training {s['job']}", f"{s['updates']} updates, {tokens}{speed}{s['seconds']/3600:.2f} h, "
                             f"peak {s['peak_gb'] or 0:.0f} GB{extra}"])
     write_csv(folder/"diagnostics.csv", ["Quantity", "Value"], diagnostics)
     sections.extend(["## Diagnostics", markdown(["Quantity", "Value"], diagnostics)])

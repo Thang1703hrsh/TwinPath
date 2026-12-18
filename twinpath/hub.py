@@ -105,7 +105,7 @@ def results_files(cfg):
     """The report of analysis.py, and the small JSON files of the run folder behind it. No data, paths or logs."""
     out = files(ROOT/"results"/cfg.run_name, "results/") if (ROOT/"results"/cfg.run_name).is_dir() else []
     run = cfg.out
-    for name in ("select.json", "select_final.json"):
+    for name in ("select.json", "select_final.json", "calibration.json"):
         if (run/name).is_file():
             out.append((f"run/{name}", run/name))
     for sub in ("judge", "eval"):
@@ -125,7 +125,8 @@ def extras(cfg):
         except (OSError, ValueError):
             continue
         timings[marker.stem] = {k: done.get(k) for k in ("seconds", "gpu", "finished")} | {"worker": bool(done.get("host"))}
-    settings = cfg.raw | {"pair": cfg.pair, "run_name": cfg.run_name, "train_seed": cfg.train_seed}
+    settings = cfg.raw | {"pair": cfg.pair, "run_name": cfg.run_name, "train_seed": cfg.train_seed,
+                          "profile": getattr(cfg, "profile", "study")}
     return {"run/settings.json": settings, "run/timings.json": timings}
 
 
